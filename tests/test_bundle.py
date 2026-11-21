@@ -127,6 +127,65 @@ def test_bundle_refuses_overwrite(tmp_path: Path):
     assert Vault.open(dst / "vault.json", None).identity.alias == "Existing"
 
 
+def test_bundle_replace_overwrites_existing(tmp_path: Path):
+    """replace=True swaps the existing vault for the imported one."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    vault = _make_vault(src, None)
+    text = vault.export_bundle({})
+    existing = Vault.create(dst / "vault.json", new_identity("Existing"), None)
+    assert existing.identity.alias == "Existing"
+
+    restored = Vault.import_bundle(
+        text, dst / "vault.json", None, dst / "archive", replace=True
+    )
+    assert restored.identity.alias == "Alice"
+    assert restored.identity.fingerprint == vault.identity.fingerprint
+    # Re-reading from disk confirms the replacement persisted.
+    assert Vault.open(dst / "vault.json", None).identity.alias == "Alice"
+
+
+def test_bundle_replace_wrong_pin_preserves_existing(tmp_path: Path):
+    """A wrong PIN must NOT destroy the existing vault (validate-first)."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    vault = _make_vault(src, "123456")
+    text = vault.export_bundle({})
+    existing = Vault.create(dst / "vault.json", new_identity("Existing"), None)
+
+    with pytest.raises(VaultError):
+        Vault.import_bundle(
+            text, dst / "vault.json", "654321", dst / "archive", replace=True
+        )
+    # The existing vault survived the failed import.
+    assert (dst / "vault.json").exists()
+    assert Vault.open(dst / "vault.json", None).identity.alias == "Existing"
+
+
+def test_bundle_replace_corrupt_bundle_preserves_existing(tmp_path: Path):
+    """A corrupt bundle must NOT destroy the existing vault."""
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    existing = Vault.create(dst / "vault.json", new_identity("Existing"), None)
+
+    with pytest.raises(VaultError):
+        Vault.import_bundle(
+            "not json at all",
+            dst / "vault.json",
+            None,
+            dst / "archive",
+            replace=True,
+        )
+    assert (dst / "vault.json").exists()
+    assert Vault.open(dst / "vault.json", None).identity.alias == "Existing"
+
+
 def test_bundle_rejects_non_bundle_file(tmp_path: Path):
     dst = tmp_path / "dst"
     dst.mkdir()

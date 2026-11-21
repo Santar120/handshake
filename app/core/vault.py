@@ -292,15 +292,25 @@ class Vault:
         path: Path,
         pin: str | None,
         archive_dir: Path | None = None,
+        replace: bool = False,
     ) -> "Vault":
         """Restore a vault (and its archive) from an exported bundle.
 
-        Refuses to overwrite an existing vault. Returns the new Vault.
+        Refuses to overwrite an existing vault unless ``replace`` is True
+        (used by the add-device mirror, where the receiving device's
+        throwaway identity is discarded). Returns the new Vault.
+
+        The bundle is fully validated (and decrypted, if PIN-protected)
+        *before* the existing vault is removed, so a wrong PIN or a
+        corrupt file never destroys the current vault.
         """
-        if path.exists():
+        if path.exists() and not replace:
             raise VaultError(
                 "a vault already exists here — delete it first to import"
             )
+
+        # Validate and decrypt first — never touch the existing vault
+        # until we know the bundle is good.
         try:
             doc = json.loads(text)
         except json.JSONDecodeError as exc:
@@ -327,6 +337,15 @@ class Vault:
         identity = _identity_from_dict(data["identity"])
         peers = [Peer.from_dict(p) for p in data.get("peers", [])]
         settings = Settings.from_dict(data.get("settings", {}))
+
+        # Bundle is valid — now safe to replace the existing vault.
+        if path.exists():
+            path.unlink()
+            if archive_dir is not None:
+                db = Path(archive_dir) / "archive.db"
+                if db.exists():
+                    db.unlink()
+
         vault = cls(
             path=path,
             identity=identity,

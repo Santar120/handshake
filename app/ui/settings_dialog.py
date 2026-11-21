@@ -151,12 +151,22 @@ class SettingsDialog(QDialog):
             import_btn.clicked.connect(self._import_bundle)
             grid.addWidget(import_btn, 1, 1)
 
+            mirror_btn = QPushButton("Add a second device…")
+            mirror_btn.setToolTip(
+                "Send your identity and history over the encrypted channel to "
+                "a connected device so it becomes a mirror of this one."
+            )
+            mirror_btn.clicked.connect(self._mirror_device)
+            grid.addWidget(mirror_btn, 2, 0, 1, 2)
+
             transfer_note = QLabel(
-                "Importing replaces your current identity, peers and history."
+                "Importing replaces your current identity, peers and history. "
+                "Adding a second device sends everything to a connected device "
+                "over the encrypted channel."
             )
             transfer_note.setObjectName("muted")
             transfer_note.setWordWrap(True)
-            grid.addWidget(transfer_note, 2, 0, 1, 2)
+            grid.addWidget(transfer_note, 3, 0, 1, 2)
 
             layout.addWidget(transfer)
 
@@ -284,3 +294,44 @@ class SettingsDialog(QDialog):
         if self._on_imported is not None:
             self._on_imported()
         self.accept()
+
+    def _mirror_device(self) -> None:
+        assert self._core is not None
+        # Only connected peers can receive a mirror (it travels over the
+        # encrypted channel).
+        connected = [
+            p for p in self._core.peers()
+            if self._core.is_connected(p.fingerprint_display)
+        ]
+        if not connected:
+            QMessageBox.information(
+                self,
+                "Add a second device",
+                "Connect to the new device first (it must have added you as a "
+                "peer), then try again.",
+            )
+            return
+        names = "\n".join(f"  • {p.alias}  ({p.transport})" for p in connected)
+        box = QMessageBox(self)
+        box.setWindowTitle("Add a second device")
+        box.setText(
+            "Send your identity, peers, settings and chat history to one of "
+            "your connected devices? It will ask you to confirm before it "
+            "replaces its own identity."
+        )
+        box.setInformativeText(f"Connected devices:\n{names}")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        # Default to the only connected device; with several, pick the first
+        # (the user can disconnect the others to disambiguate).
+        target = connected[0]
+        self._core.mirror_to(target.fingerprint_display)
+        QMessageBox.information(
+            self,
+            "Mirror sent",
+            f"Your identity was sent to {target.alias}. Confirm the mirror on "
+            "that device to finish the setup.",
+        )

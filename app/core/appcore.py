@@ -24,7 +24,7 @@ from ..core.vault import Peer, Settings, Vault, VaultError
 from ..net.dialer import Dialer
 from ..net.discovery import Discovery
 from ..net.listener import Listener
-from ..protocol.messages import TYPE_CONTROL, TYPE_TEXT, Envelope
+from ..protocol.messages import CTL_MIRROR, TYPE_CONTROL, TYPE_TEXT, Envelope
 from ..protocol.states import ConnState
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,8 @@ class AppCore(QObject):
     # LAN discovery: (alias, fingerprint_display, host, port, beacon_text)
     peer_discovered = Signal(str, str, str, int, str)
     discovery_stopped = Signal()
+    # A peer sent us its identity bundle (add-device mirror). Source fp display.
+    mirror_received = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -54,6 +56,8 @@ class AppCore(QObject):
         self._discovery_timer: threading.Timer | None = None
         self._inactivity_lock: threading.Timer | None = None
         self._stopped = False
+        # (source_fp_display, bundle_text) when a mirror is awaiting confirm.
+        self._pending_mirror: tuple[str, str] | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -432,6 +436,61 @@ class AppCore(QObject):
         self._adopt_vault(vault)
         self.state_changed.emit("imported", "identity imported")
 
+    # -- add a second device (mirror over the encrypted channel) -----------
+
+    def mirror_to(self, fingerprint_display: str) -> None:
+        """Send this device's full bundle (identity, peers, settings,
+        history) to a connected peer so it can become a mirror of us.
+
+        The bundle travels inside the already-encrypted channel, so it is
+        protected end to end. The receiving device confirms before it
+        replaces its own (throwaway) identity.
+        """
+        assert self.vault is not None
+        conn = self._connection_for(fingerprint_display)
+        if conn is None:
+            self.error.emit("not connected to that peer")
+            return
+        archive = self.archive.list_files() if self.archive is not None else {}
+        bundle = self.vault.export_bundle(archive)
+        env = Envelope.control(
+            self.identity.fingerprint_display, 0, CTL_MIRROR, bundle=bundle
+        )
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception as exc:
+            self.error.emit(f"mirror failed: {exc}")
+
+    def pending_mirror(self) -> tuple[str, str] | None:
+        """The (source fp display, bundle text) awaiting confirmation, if any."""
+        return self._pending_mirror
+
+    def accept_mirror(self, pin: str | None) -> None:
+        """Replace this device's identity with the pending mirror bundle.
+
+        The current (throwaway) identity is discarded; the device becomes a
+        full copy of the source — same keys, peers, settings and history.
+        """
+        if self._pending_mirror is None:
+            self.error.emit("no mirror to accept")
+            return
+        source_fp, bundle = self._pending_mirror
+        self._pending_mirror = None
+        try:
+            vault = Vault.import_bundle(
+                bundle, vault_path(), pin, archive_dir(), replace=True
+            )
+        except VaultError as exc:
+            self.error.emit(f"mirror failed: {exc}")
+            return
+        self._run(self.shutdown())
+        self._adopt_vault(vault)
+        self.state_changed.emit("imported", "device mirrored")
+
+    def reject_mirror(self) -> None:
+        """Discard a pending mirror without changing this device."""
+        self._pending_mirror = None
+
     # -- callbacks from the network layer (loop thread) --------------------
 
     def _on_message(self, fp: str, env: Envelope) -> None:
@@ -439,6 +498,11 @@ class AppCore(QObject):
             if self.archive is not None and self.vault is not None:
                 if self.vault.settings.archive_enabled:
                     self.archive.append(fp, env.__dict__)
+        elif env.type == TYPE_CONTROL and env.payload.get("subtype") == CTL_MIRROR:
+            # A peer is offering to mirror us. Hold the bundle until the
+            # user confirms (accepting replaces this device's identity).
+            self._pending_mirror = (fp, env.payload.get("bundle", ""))
+            self.mirror_received.emit(fp)
         self.message_received.emit(fp, env)
 
     def _on_state(self, fp: str, state: str) -> None:

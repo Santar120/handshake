@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -412,6 +414,7 @@ class MainWindow(QMainWindow):
         core.error.connect(self._on_error)
         core.peer_discovered.connect(self._on_peer_discovered)
         core.discovery_stopped.connect(self._on_discovery_stopped)
+        core.mirror_received.connect(self._on_mirror_received)
 
         # -- screen lock ------------------------------------------------------
         # Re-lock when the OS screen locks (e.g. laptop lid closed / screen
@@ -706,6 +709,53 @@ class MainWindow(QMainWindow):
 
     def _on_error(self, message: str) -> None:
         self._status.showMessage(message, 8000)
+
+    def _on_mirror_received(self, source_fp: str) -> None:
+        """A connected device sent us its identity bundle (add-device).
+
+        Confirm before replacing this device's identity. If the source
+        vault is PIN-protected, ask for that PIN first.
+        """
+        pending = self._core.pending_mirror()
+        if pending is None:
+            return
+        source_fp, bundle = pending
+        source = next(
+            (p for p in self._core.peers() if p.fingerprint_display == source_fp),
+            None,
+        )
+        source_name = source.alias if source else "another device"
+
+        pin: str | None = None
+        try:
+            doc = json.loads(bundle)
+        except Exception:
+            doc = {}
+        if doc.get("encrypted"):
+            pin, ok = QInputDialog.getText(
+                self,
+                "Device PIN",
+                f"{source_name} is PIN-protected. Enter its PIN:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                self._core.reject_mirror()
+                return
+
+        answer = QMessageBox.question(
+            self,
+            "Add this device as a mirror",
+            f"{source_name} wants to become a mirror of this device.\n\n"
+            "This replaces this device's current identity, peers and chat "
+            "history with the received ones. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._core.reject_mirror()
+            return
+        self._core.accept_mirror(pin)
+        self._after_import()
 
     # -- lock ----------------------------------------------------------------
 

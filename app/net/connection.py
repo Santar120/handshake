@@ -42,6 +42,7 @@ from ..protocol.messages import (
     CTL_CONNECT,
     CTL_DISCONNECT,
     CTL_KEYCHECK,
+    CTL_MIRROR,
     CTL_PING,
     CTL_PONG,
     CTL_ROTATE,
@@ -313,7 +314,7 @@ class PeerConnection:
             elif subtype == CTL_DISCONNECT:
                 self._close_reason = "peer disconnected"
                 await self._close()
-            elif subtype == CTL_ROTATE and self._on_message:
+            elif subtype in (CTL_ROTATE, CTL_MIRROR) and self._on_message:
                 self._on_message(env)
             # pong / connect / keycheck: nothing to do here
         else:

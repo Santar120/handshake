@@ -21,6 +21,7 @@ CTL_PONG = "pong"
 CTL_CONNECT = "connect"
 CTL_DISCONNECT = "disconnect"
 CTL_ROTATE = "rotate"
+CTL_MIRROR = "mirror"
 
 
 def new_message_id() -> str:
