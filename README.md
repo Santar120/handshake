@@ -38,7 +38,7 @@ connect/disconnect with full state machine and heartbeats, encrypted 1:1
 text chat, encrypted session archive, PyInstaller packaging for all three
 OSes.
 
-See `docs/` for the protocol, security model, and setup.
+See `docs/` for the architecture, protocol, security model, and setup.
 
 ## Development
 
