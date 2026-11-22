@@ -14,7 +14,7 @@ Build incrementally: finish the top item, then move down.
       syncs can't create duplicates.
 - [x] Legacy JSON archives auto-migrate on first open.
 
-## UI polish (in progress)
+## UI polish (DONE)
 
 - [x] Chat bubbles: removed the in-bubble name + time header so
       messages read like a normal chat (iPhone-style). Date dividers

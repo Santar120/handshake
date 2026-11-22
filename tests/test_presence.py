@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
+from pathlib import Path
 
 from app.core.appcore import AppCore
 from app.core.identity import new_identity
@@ -79,3 +81,57 @@ def test_auto_connect_only_targets_saved_peers(tmp_path):
     assert core.peer_presence_state(unknown_peer.fingerprint_display) == "available"
     core._presence_seen_at[unknown_peer.fingerprint_display] = time.monotonic() - 7
     assert core.peer_presence_state(unknown_peer.fingerprint_display) == "offline"
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _spin_until(qapp, condition, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _start_core(alias: str, port: int, home: Path, monkeypatch) -> AppCore:
+    monkeypatch.setenv("HANDSHAKE_HOME", str(home))
+    home.mkdir()
+    core = AppCore()
+    core.start()
+    core.onboard(alias, None)
+    core.update_settings(listen_port=port)
+    return core
+
+
+def test_auto_connects_to_added_peer_from_lan_presence(
+    qapp, tmp_path, monkeypatch
+):
+    alice_port = _free_port()
+    bob_port = _free_port()
+    while bob_port == alice_port:
+        bob_port = _free_port()
+    alice = _start_core("Alice", alice_port, tmp_path / "alice", monkeypatch)
+    bob = _start_core("Bob", bob_port, tmp_path / "bob", monkeypatch)
+    try:
+        alice.add_peer(bob.export_card_json(), "127.0.0.1", bob_port, None)
+        bob.add_peer(alice.export_card_json(), "127.0.0.1", alice_port, None)
+
+        alice.update_settings(presence_enabled=True)
+        bob.update_settings(auto_connect_enabled=True)
+
+        assert _spin_until(
+            qapp,
+            lambda: bob.is_connected(alice.identity.fingerprint_display),
+            timeout=12,
+        )
+    finally:
+        for core in (alice, bob):
+            core.stop()
+            if core.archive is not None:
+                core.archive.close()

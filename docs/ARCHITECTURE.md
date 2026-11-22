@@ -85,14 +85,14 @@ Rules that keep the layers honest:
 | `connection.py` | `PeerConnection` — one TCP connection, full lifecycle. Runs the state machine, the handshake, key confirmation, heartbeats (10 s) and drop detection (30 s). Handles both roles (dialer and listener). This is the only place that reads/writes the socket. |
 | `listener.py` | Accepts inbound TCP connections; each becomes a `PeerConnection` in the "listener" role. Resolves the peer's identity via a `peer_lookup` callback during the handshake. |
 | `dialer.py` | Outbound connections: `connect(peer)` opens a `PeerConnection` in the "dialer" role. Tracks one connection per peer. |
-| `discovery.py` | Opt-in, time-limited LAN discovery: UDP beacons carrying the public identity card. No encryption (LAN-only, opt-in); the real channel is still established over TCP with the full handshake. |
+| `discovery.py` | LAN presence and discovery: UDP beacons carry public identity-card data. Listening can run without announcing; announcements are enabled for manual discovery or opted-in presence. Beacons are not encrypted, and the trusted connection is established separately over TCP with the full handshake. |
 
 ### app/ui
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | `MainWindow` (shell: peer list, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box). The only UI file that talks to `AppCore` directly. |
-| `settings_dialog.py` | Settings and export/import backup; mirror pairing and the trusted-mirror roster are grouped in a dedicated subpage. |
+| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box). The only UI file that talks to `AppCore` directly. |
+| `settings_dialog.py` | Settings, export/import backup, and separate device-local presence and auto-connect controls; mirror pairing and the trusted-mirror roster are grouped in a dedicated subpage. |
 | `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
 | `add_peer_dialog.py` | Paste/scan an Identity Card, set host/port/PSK. |
@@ -191,11 +191,13 @@ New device: first-run onboarding → enter primary address + pairing key
 The pairing key is not included in the exported/transferred bundle. The
 primary must be reachable at the entered address; no relay or NAT traversal
 service is implemented. Because both devices share the same identity keys,
-they can connect to the same peers. Conflict handling for two live mirrors
-is still planned — see PLAN.md. Same-identity mirror handshakes require the
-remote per-install signing key to match the trusted roster. Event
-synchronization and cross-device revocation propagation are not implemented
-yet.
+they can connect to the same peers. Messages merge as append-only events;
+the primary authors versioned snapshots for shared editable state.
+Same-identity mirror handshakes require the remote per-install signing key to
+match the trusted roster. Event synchronization uses a durable per-device
+outbox and acknowledgements; signed primary-authored roster snapshots
+propagate revocations. See PLAN.md for the completed conflict rules and
+the optional, unscheduled relay expansion.
 
 ## Where things connect (the seams)
 
