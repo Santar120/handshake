@@ -62,7 +62,9 @@ class IdentityCardWidget(QFrame):
         if self._address:
             left.addWidget(self._field("Address", self._address))
         fp = fingerprint_label(identity.fingerprint_display)
-        left.addWidget(QLabel("Fingerprint"))
+        fingerprint_title = QLabel("Fingerprint")
+        fingerprint_title.setObjectName("muted")
+        left.addWidget(fingerprint_title)
         left.addWidget(fp)
         body.addLayout(left, 1)
 
@@ -94,7 +96,7 @@ class IdentityCardWidget(QFrame):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(1)
         label = QLabel(name)
-        label.setObjectName("identityFieldLabel")
+        label.setObjectName("muted")
         mono = mono_label(value)
         mono.setWordWrap(True)
         v.addWidget(label)

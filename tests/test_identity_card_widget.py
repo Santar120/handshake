@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QLabel, QWidget
 
 from app.core.identity import new_identity
 from app.ui.identity_card_widget import IdentityCardWidget
@@ -17,7 +17,7 @@ def test_identity_card_fields_have_transparent_backgrounds(qapp):
     qapp.processEvents()
     try:
         fields = card.findChildren(QWidget, "identityField")
-        labels = card.findChildren(QWidget, "identityFieldLabel")
+        labels = card.findChildren(QLabel)
         assert fields
         assert labels
         assert all(
