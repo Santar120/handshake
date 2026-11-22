@@ -120,6 +120,41 @@ def test_secondary_mirror_cannot_manage_mirror_trust(qapp):
     assert dialog.pairing_key == "existing-key"
 
 
+def test_mirror_settings_show_pending_delivery_status(qapp, tmp_path: Path):
+    identity = new_identity("Alice")
+    primary = Vault.create(tmp_path / "primary.json", identity, None)
+    remote = Vault.create(tmp_path / "remote.json", identity, None)
+    trusted = TrustedMirror(
+        remote.settings.device_id,
+        "Laptop",
+        identity.fingerprint_display,
+        device_public_key=remote.settings.device_public_key,
+    )
+    primary.settings.trusted_mirrors = [trusted]
+    core = AppCore()
+    core.vault = primary
+    core.archive = Archive(primary._key, tmp_path / "archive")
+    queued = Envelope.text(identity.fingerprint_display, 1, "pending")
+    core.archive.queue_sync_event(
+        identity.fingerprint_display,
+        queued.__dict__,
+        [remote.settings.device_id],
+    )
+    dialog = MirrorSettingsDialog(None, [trusted], core=core)
+    item = dialog.mirror_list.item(0)
+
+    assert "Sync: Offline; 1 update queued" in item.text()
+    core.archive.acknowledge_sync_event(
+        remote.settings.device_id, queued.id
+    )
+    dialog._refresh_sync_status()
+    assert "Sync: Offline; no queued updates" in item.text()
+
+    dialog.reject()
+    assert not dialog._sync_status_timer.isActive()
+    core.archive.close()
+
+
 def test_first_run_mirror_authenticates_and_imports_bundle(
     qapp, hs_home, tmp_path: Path, monkeypatch
 ):

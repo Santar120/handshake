@@ -678,6 +678,18 @@ class AppCore(QObject):
             return []
         return self.archive.load(fingerprint_display)
 
+    def mirror_sync_status(self) -> dict[str, tuple[bool, int]]:
+        """Return connection state and unacknowledged event count per mirror."""
+        if self.vault is None or self.archive is None:
+            return {}
+        return {
+            mirror.device_id: (
+                self._connection_for_device(mirror.device_id) is not None,
+                self.archive.pending_sync_count(mirror.device_id),
+            )
+            for mirror in self.vault.settings.trusted_mirrors
+        }
+
     def _queue_message_sync(self, peer: str, envelope: Envelope) -> None:
         if self.archive is None or self.vault is None:
             return

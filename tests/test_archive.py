@@ -68,14 +68,19 @@ def test_sync_outbox_persists_per_device_until_ack(tmp_path: Path):
     arch.queue_sync_event("PEER", env, ["device-a", "device-b"])
     reopened = Archive(key, tmp_path)
 
+    assert reopened.pending_sync_count("device-a") == 1
+    assert reopened.pending_sync_count("device-b") == 1
     assert reopened.pending_sync_events("device-a") == [
         {"event_id": "message-1", "peer": "PEER", "envelope": env}
     ]
     reopened.acknowledge_sync_event("device-a", "message-1")
+    assert reopened.pending_sync_count("device-a") == 0
+    assert reopened.pending_sync_count("device-b") == 1
     assert reopened.pending_sync_events("device-a") == []
     assert reopened.pending_sync_events("device-b")
 
     reopened.revoke_sync_device("device-b")
+    assert reopened.pending_sync_count("device-b") == 0
     assert reopened.pending_sync_events("device-b") == []
 
 

@@ -104,8 +104,10 @@ mirrored. Replace that with a first-run flow (decided with user,
       close active connections for removed devices. Re-pairing clears that
       device's revocation tombstone; an offline revoked device cannot be
       forced to erase its data or identity keys.
-- [ ] Add sync status and delivery progress to the mirror-management
-      subpage. Keep offline export/import under Backup or Restore.
+- [x] Add per-mirror connection status and queued-delivery counts to the
+      mirror-management subpage. Pending counts decrease as each mirror
+      acknowledges durable receipt. Keep offline export/import under Backup
+      or Restore.
 - [ ] **Presence and auto-connect**: advertise availability on the LAN
       only when enabled; auto-connect only to already-added peers when
       the separate auto-connect option is enabled. Show connected
@@ -118,6 +120,18 @@ mirrored. Replace that with a first-run flow (decided with user,
       shared editable state is primary-authored and revision-ordered.
 
 ## Back burner (recorded, not scheduled)
+
+### Opt-in friend-of-friend forwarding (optional expansion)
+
+- Allow explicitly opted-in contacts to relay opaque, end-to-end-encrypted
+  message packets over multiple hops when direct delivery is unavailable.
+- Keep "allow relaying for this contact" separate from "allow delivery to me
+  through relays"; relay permission does not imply transitive contact trust.
+- Preserve direct delivery as the default and fallback. Any store-and-forward
+  design needs hop/expiry limits, queue quotas, acknowledgements, abuse
+  controls, and metadata-privacy review.
+- This is a future expansion, not a requirement for completing the core
+  mirror, presence, or auto-connect work.
 
 ### Relay system
 

@@ -6,7 +6,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -243,6 +243,7 @@ class SettingsDialog(QDialog):
                 self._settings.device_id == self._settings.primary_device_id
             ),
             primary_device_id=self._settings.primary_device_id,
+            core=self._core,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._mirror_pairing_key = dialog.pairing_key
@@ -374,6 +375,7 @@ class MirrorSettingsDialog(QDialog):
         *,
         can_manage: bool = True,
         primary_device_id: str = "",
+        core: AppCore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Mirror devices")
@@ -382,6 +384,8 @@ class MirrorSettingsDialog(QDialog):
         self.trusted_mirrors = list(trusted_mirrors)
         self._can_manage = can_manage
         self._primary_device_id = primary_device_id
+        self._core = core
+        self._mirror_items: dict[str, QListWidgetItem] = {}
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -396,6 +400,14 @@ class MirrorSettingsDialog(QDialog):
         description.setObjectName("muted")
         description.setWordWrap(True)
         layout.addWidget(description)
+        if core is not None:
+            sync_note = QLabel(
+                "Status refreshes automatically. Pending updates disappear "
+                "after the mirror confirms receipt."
+            )
+            sync_note.setObjectName("muted")
+            sync_note.setWordWrap(True)
+            layout.addWidget(sync_note)
         if not can_manage:
             read_only_note = QLabel(
                 "Only the primary mirror device can pair or revoke devices."
@@ -451,13 +463,21 @@ class MirrorSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self._sync_status_timer = QTimer(self)
+        self._sync_status_timer.setInterval(1000)
+        self._sync_status_timer.timeout.connect(self._refresh_sync_status)
+        self.finished.connect(self._sync_status_timer.stop)
+        if core is not None:
+            self._sync_status_timer.start()
 
     def _render_mirrors(self) -> None:
         self.mirror_list.clear()
+        self._mirror_items.clear()
         if not self.trusted_mirrors:
             item = QListWidgetItem("No trusted mirrors yet")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.mirror_list.addItem(item)
+            self._refresh_sync_status()
             return
         for mirror in self.trusted_mirrors:
             address = (
@@ -471,6 +491,51 @@ class MirrorSettingsDialog(QDialog):
             if mirror.device_id != self._primary_device_id:
                 item.setData(Qt.ItemDataRole.UserRole, mirror.device_id)
             self.mirror_list.addItem(item)
+            self._mirror_items[mirror.device_id] = item
+        self._refresh_sync_status()
+
+    def _refresh_sync_status(self) -> None:
+        statuses = (
+            self._core.mirror_sync_status()
+            if self._core is not None
+            else {}
+        )
+        for mirror in self.trusted_mirrors:
+            item = self._mirror_items.get(mirror.device_id)
+            if item is None:
+                continue
+            address = (
+                f"{mirror.host}:{mirror.port}"
+                if mirror.host and mirror.port
+                else "Address not available"
+            )
+            status = statuses.get(mirror.device_id)
+            if status is None:
+                status_text = "Sync: unavailable"
+            else:
+                connected, pending = status
+                if connected:
+                    state_text = "Connected"
+                else:
+                    state_text = "Offline"
+                if pending:
+                    update_word = "update" if pending == 1 else "updates"
+                    delivery_text = (
+                        f"{pending} {update_word} awaiting acknowledgement"
+                        if connected
+                        else f"{pending} {update_word} queued"
+                    )
+                else:
+                    delivery_text = (
+                        "no pending updates"
+                        if connected
+                        else "no queued updates"
+                    )
+                status_text = f"Sync: {state_text}; {delivery_text}"
+            item.setText(
+                f"{mirror.label}\n{address}\n"
+                f"Device ID: {mirror.device_id}\n{status_text}"
+            )
 
     def _revoke_selected_mirror(self) -> None:
         if not self._can_manage:

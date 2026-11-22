@@ -181,6 +181,15 @@ class Archive:
             )
         return events
 
+    def pending_sync_count(self, device_id: str) -> int:
+        """Return the number of unacknowledged deliveries for one mirror."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM sync_deliveries WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+        return int(row[0])
+
     def acknowledge_sync_event(self, device_id: str, event_id: str) -> None:
         """Remove one delivery after the mirror has confirmed receipt."""
         with self._lock:
