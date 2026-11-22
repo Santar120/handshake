@@ -97,6 +97,29 @@ def test_settings_keeps_backup_controls_and_saves_generated_key(
     assert settings.mirror_pairing_key is None
 
 
+def test_secondary_mirror_cannot_manage_mirror_trust(qapp):
+    trusted = TrustedMirror(
+        "a" * 32,
+        "Laptop",
+        "AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH",
+    )
+    dialog = MirrorSettingsDialog(
+        "existing-key",
+        [trusted],
+        can_manage=False,
+        primary_device_id="b" * 32,
+    )
+
+    dialog.mirror_list.setCurrentRow(0)
+    assert not dialog.revoke_mirror_btn.isEnabled()
+    assert not dialog.generate_key_btn.isEnabled()
+    assert not dialog.copy_key_btn.isEnabled()
+    dialog._revoke_selected_mirror()
+    dialog._generate_mirror_key()
+    assert dialog.trusted_mirrors == [trusted]
+    assert dialog.pairing_key == "existing-key"
+
+
 def test_first_run_mirror_authenticates_and_imports_bundle(
     qapp, hs_home, tmp_path: Path, monkeypatch
 ):

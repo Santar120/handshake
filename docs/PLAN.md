@@ -86,7 +86,7 @@ mirrored. Replace that with a first-run flow (decided with user,
       per-install Ed25519 keys and the local trusted-mirror roster.
 - [x] Enforce the trusted roster for mirror handshakes and message-sync
       events. Local revocation removes queued deliveries and disconnects
-      the device; revocation propagation is still pending.
+      the device.
 - [x] **Event-driven message sync**: queue a message event only when a
       message is added, persist it in the encrypted per-device outbox,
       retry on mirror activity/startup, and remove it after that mirror
@@ -99,12 +99,13 @@ mirrored. Replace that with a first-run flow (decided with user,
       Complete snapshots carry a monotonically increasing revision, so
       newer primary state supersedes stale snapshots; messages remain
       append-only and deduplicated by message ID.
+- [x] Propagate mirror revocations with primary-signed roster snapshots.
+      Mirrors verify the Ed25519 signature, drop queued deliveries, and
+      close active connections for removed devices. Re-pairing clears that
+      device's revocation tombstone; an offline revoked device cannot be
+      forced to erase its data or identity keys.
 - [ ] Add sync status and delivery progress to the mirror-management
       subpage. Keep offline export/import under Backup or Restore.
-- [ ] **Revocation semantics**: stop future sync from a revoked device.
-      Revocation cannot erase data or copied identity keys already on
-      that device; fully invalidating a shared identity requires
-      rotating its keys and updating peers.
 - [ ] **Presence and auto-connect**: advertise availability on the LAN
       only when enabled; auto-connect only to already-added peers when
       the separate auto-connect option is enabled. Show connected

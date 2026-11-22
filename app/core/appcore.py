@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import json
 import logging
 import math
 import threading
@@ -16,11 +17,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cryptography.exceptions import InvalidSignature
 from PySide6.QtCore import QObject, Signal
 
 from ..core.addresses import best_address, detect_lan_ip
 from ..core.archive import Archive
-from ..core.crypto import HandshakeError, b64_decode, fingerprint_parse
+from ..core.crypto import (
+    HandshakeError,
+    b64_decode,
+    b64_encode,
+    fingerprint_parse,
+)
 from ..core.identity import Identity, PeerIdentity, new_identity, parse_card
 from ..core.paths import archive_dir, vault_path
 from ..core.vault import (
@@ -50,6 +57,26 @@ from ..protocol.messages import (
 from ..protocol.states import ConnState
 
 log = logging.getLogger(__name__)
+
+
+def _shared_state_signing_bytes(message: dict) -> bytes:
+    payload = {
+        key: value
+        for key, value in message["payload"].items()
+        if key != "signature"
+    }
+    signed_message = {
+        "type": message["type"],
+        "sender": message["sender"],
+        "seq": message["seq"],
+        "ts": message["ts"],
+        "group": message.get("group"),
+        "id": message["id"],
+        "payload": payload,
+    }
+    return json.dumps(
+        signed_message, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def _is_device_id(value: object) -> bool:
@@ -443,6 +470,21 @@ class AppCore(QObject):
             return
         settings.shared_state_version += 1
         shared_settings = list(settings.shared_settings)
+        primary_mirror = TrustedMirror(
+            device_id=settings.device_id,
+            label="Primary device",
+            fingerprint_display=self.identity.fingerprint_display,
+            device_public_key=settings.device_public_key,
+            host=self.advertised_address() or "",
+            port=settings.listen_port,
+            trusted_at=0.0,
+        )
+        mirrors = [
+            mirror
+            for mirror in settings.trusted_mirrors
+            if mirror.device_id != settings.device_id
+        ]
+        mirrors.append(primary_mirror)
         envelope = Envelope(
             type=TYPE_SYNC_STATE,
             sender=self.identity.fingerprint_display,
@@ -456,8 +498,18 @@ class AppCore(QObject):
                     name: getattr(settings, name)
                     for name in shared_settings
                 },
+                "mirrors": [mirror.to_dict() for mirror in mirrors],
+                "revoked_mirror_ids": list(settings.revoked_mirror_ids),
             },
         )
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+
+        signature = Ed25519PrivateKey.from_private_bytes(
+            bytes.fromhex(settings.device_signing_key)
+        ).sign(_shared_state_signing_bytes(envelope.__dict__))
+        envelope.payload["signature"] = b64_encode(signature)
         self.vault.save()
         device_ids = [
             mirror.device_id for mirror in settings.trusted_mirrors
@@ -809,7 +861,11 @@ class AppCore(QObject):
     def update_settings(self, **kwargs) -> None:
         assert self.vault is not None
         settings = self.vault.settings
-        if {"primary_device_id", "shared_state_version"} & kwargs.keys():
+        if {
+            "primary_device_id",
+            "shared_state_version",
+            "revoked_mirror_ids",
+        } & kwargs.keys():
             raise ValueError("primary mirror state is managed internally")
         is_primary = settings.device_id == settings.primary_device_id
         requested_shared = kwargs.get("shared_settings", settings.shared_settings)
@@ -824,16 +880,42 @@ class AppCore(QObject):
             raise ValueError(
                 "Only the primary mirror device can change shared settings"
             )
+        if not is_primary and (
+            kwargs.get("trusted_mirrors", settings.trusted_mirrors)
+            != settings.trusted_mirrors
+            or kwargs.get("mirror_pairing_key", settings.mirror_pairing_key)
+            != settings.mirror_pairing_key
+        ):
+            raise ValueError(
+                "Only the primary mirror device can manage mirror trust"
+            )
         old_shared_settings = list(settings.shared_settings)
         old_shared_values = {
             name: getattr(settings, name)
             for name in old_shared_settings
         }
+        old_revoked_mirror_ids = set(settings.revoked_mirror_ids)
         old_port = self.vault.settings.listen_port
         old_mirror_ids = {
             mirror.device_id for mirror in self.vault.settings.trusted_mirrors
         }
         self.vault.update_settings(**kwargs)
+        new_port = self.vault.settings.listen_port
+        new_mirror_ids = {
+            mirror.device_id for mirror in self.vault.settings.trusted_mirrors
+        }
+        added_mirror_ids = new_mirror_ids - old_mirror_ids
+        removed_mirror_ids = old_mirror_ids - new_mirror_ids
+        for device_id in removed_mirror_ids:
+            if self.archive is not None:
+                self.archive.revoke_sync_device(device_id)
+            self._schedule_coroutine(self._disconnect_trusted_mirror(device_id))
+        if is_primary and (added_mirror_ids or removed_mirror_ids):
+            settings.revoked_mirror_ids = sorted(
+                (old_revoked_mirror_ids | removed_mirror_ids)
+                - added_mirror_ids
+            )
+            self.vault.save()
         shared_changed = is_primary and (
             old_shared_settings != settings.shared_settings
             or any(
@@ -841,17 +923,8 @@ class AppCore(QObject):
                 for name in set(old_shared_settings) | set(settings.shared_settings)
             )
         )
-        if shared_changed:
+        if shared_changed or (is_primary and (added_mirror_ids or removed_mirror_ids)):
             self._queue_shared_state_snapshot()
-        new_port = self.vault.settings.listen_port
-        new_mirror_ids = {
-            mirror.device_id for mirror in self.vault.settings.trusted_mirrors
-        }
-        added_mirror_ids = new_mirror_ids - old_mirror_ids
-        for device_id in old_mirror_ids - new_mirror_ids:
-            if self.archive is not None:
-                self.archive.revoke_sync_device(device_id)
-            self._schedule_coroutine(self._disconnect_trusted_mirror(device_id))
         if added_mirror_ids:
             self._schedule_mirror_sync(connect_all=True)
         # A port change requires restarting the listener (peers must update
@@ -926,6 +999,13 @@ class AppCore(QObject):
 
     def approve_mirror(self, fingerprint_display: str) -> bool:
         """Send a bundle after a user approves an authenticated mirror request."""
+        if (
+            self.vault is not None
+            and self.vault.settings.device_id
+            != self.vault.settings.primary_device_id
+        ):
+            self.error.emit("only the primary mirror device can add mirrors")
+            return False
         device_id = self._mirror_request_device_ids.get(fingerprint_display)
         device_public_key = self._mirror_request_device_public_keys.get(
             fingerprint_display
@@ -956,6 +1036,12 @@ class AppCore(QObject):
             port=address[1],
         )
         previous_mirrors = list(self.vault.settings.trusted_mirrors)
+        previous_revoked_ids = list(self.vault.settings.revoked_mirror_ids)
+        self.vault.settings.revoked_mirror_ids = [
+            item
+            for item in previous_revoked_ids
+            if item != device_id
+        ]
         self.vault.settings.trusted_mirrors = [
             item
             for item in previous_mirrors
@@ -970,10 +1056,12 @@ class AppCore(QObject):
             self._mirror_request_addresses.clear()
             self.vault.settings.mirror_pairing_key = None
             self.vault.save()
+            self._queue_shared_state_snapshot()
             for other_fp in authorized_peers - {fingerprint_display}:
                 self.disconnect(other_fp)
             return True
         self.vault.settings.trusted_mirrors = previous_mirrors
+        self.vault.settings.revoked_mirror_ids = previous_revoked_ids
         self.vault.save()
         return False
 
@@ -1237,10 +1325,21 @@ class AppCore(QObject):
                     name: getattr(self.vault.settings, name)
                     for name in old_shared_settings
                 }
-                peers, shared_settings, values = shared_state
+                old_mirrors = list(self.vault.settings.trusted_mirrors)
+                old_mirror_ids = {
+                    mirror.device_id for mirror in old_mirrors
+                }
+                old_revoked_ids = set(
+                    self.vault.settings.revoked_mirror_ids
+                )
+                peers, shared_settings, values, mirrors, revoked_ids = (
+                    shared_state
+                )
                 self.vault.peers = peers
                 self.vault.settings.shared_settings = shared_settings
                 self.vault.settings.shared_state_version = message["seq"]
+                self.vault.settings.trusted_mirrors = mirrors
+                self.vault.settings.revoked_mirror_ids = revoked_ids
                 for name, value in values.items():
                     setattr(self.vault.settings, name, value)
                 self.vault.save()
@@ -1255,8 +1354,20 @@ class AppCore(QObject):
                         )
                         for name in set(old_shared_settings) | set(shared_settings)
                     )
+                    or old_mirrors != mirrors
+                    or old_revoked_ids != set(revoked_ids)
                 ):
                     self.settings_changed.emit()
+                removed_devices = old_mirror_ids - {
+                    mirror.device_id for mirror in mirrors
+                }
+                removed_devices.update(set(revoked_ids) - old_revoked_ids)
+                for device_id in removed_devices:
+                    if self.archive is not None:
+                        self.archive.revoke_sync_device(device_id)
+                    self._schedule_coroutine(
+                        self._disconnect_trusted_mirror(device_id)
+                    )
                 removed_peers = {
                     item.fingerprint_display for item in old_peers
                 } - {item.fingerprint_display for item in peers}
@@ -1301,7 +1412,9 @@ class AppCore(QObject):
 
     def _parse_shared_state_snapshot(
         self, message: dict
-    ) -> tuple[list[Peer], list[str], dict[str, Any]] | None:
+    ) -> tuple[
+        list[Peer], list[str], dict[str, Any], list[TrustedMirror], list[str]
+    ] | None:
         if self.vault is None:
             return None
         payload = message.get("payload")
@@ -1311,9 +1424,40 @@ class AppCore(QObject):
             != self.vault.settings.primary_device_id
         ):
             return None
+        signature = payload.get("signature")
+        primary_id = self.vault.settings.primary_device_id
+        primary_mirror = self._trusted_mirror_by_id(primary_id)
+        if self.vault.settings.device_id == primary_id:
+            primary_public_key = self.vault.settings.device_public_key
+        elif (
+            primary_mirror is not None
+            and primary_mirror.fingerprint_display
+            == self.vault.identity.fingerprint_display
+        ):
+            primary_public_key = primary_mirror.device_public_key
+        else:
+            return None
+        if not isinstance(signature, str) or not primary_public_key:
+            return None
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey,
+            )
+
+            Ed25519PublicKey.from_public_bytes(
+                b64_decode(primary_public_key)
+            ).verify(
+                b64_decode(signature),
+                _shared_state_signing_bytes(message),
+            )
+        except (InvalidSignature, binascii.Error, TypeError, ValueError):
+            return None
+
         peer_data = payload.get("peers")
         shared_settings = payload.get("shared_settings")
         values = payload.get("values")
+        mirror_data = payload.get("mirrors")
+        revoked_ids = payload.get("revoked_mirror_ids")
         if (
             not isinstance(peer_data, list)
             or not isinstance(shared_settings, list)
@@ -1324,6 +1468,11 @@ class AppCore(QObject):
             or len(set(shared_settings)) != len(shared_settings)
             or not isinstance(values, dict)
             or set(values) != set(shared_settings)
+            or not isinstance(mirror_data, list)
+            or not isinstance(revoked_ids, list)
+            or not all(_is_device_id(item) for item in revoked_ids)
+            or len(set(revoked_ids)) != len(revoked_ids)
+            or primary_id in revoked_ids
         ):
             return None
         if any(
@@ -1333,7 +1482,31 @@ class AppCore(QObject):
             return None
         peers = []
         seen_fingerprints: set[str] = set()
+        mirrors = []
+        seen_device_ids: set[str] = set()
+        local_device_id = self.vault.settings.device_id
         try:
+            for item in mirror_data:
+                if not isinstance(item, dict):
+                    return None
+                mirror = TrustedMirror.from_dict(item)
+                if (
+                    not _is_device_id(mirror.device_id)
+                    or mirror.fingerprint_display
+                    != self.vault.identity.fingerprint_display
+                    or mirror.device_id in seen_device_ids
+                ):
+                    return None
+                seen_device_ids.add(mirror.device_id)
+                if (
+                    mirror.device_id != local_device_id
+                    and mirror.device_id not in revoked_ids
+                    and mirror.device_public_key
+                ):
+                    mirrors.append(mirror)
+            if primary_id not in seen_device_ids:
+                return None
+
             for item in peer_data:
                 if not isinstance(item, dict):
                     return None
@@ -1365,7 +1538,7 @@ class AppCore(QObject):
                 peers.append(peer)
         except (binascii.Error, KeyError, TypeError, ValueError):
             return None
-        return peers, list(shared_settings), values
+        return peers, list(shared_settings), values, mirrors, list(revoked_ids)
 
     def _receive_sync_ack(self, fp: str, env: Envelope) -> None:
         if self.vault is None:

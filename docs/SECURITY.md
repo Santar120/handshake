@@ -73,15 +73,23 @@ Per-connection:
   identity bundles. The public key is stored in the trusted-mirror roster.
 - Same-identity handshakes are accepted only when the remote device key
   matches the local trusted-mirror roster. Removing an entry therefore
-  rejects new direct handshakes with that device on this installation.
-  Cross-device revocation propagation and ending already-open sessions are
-  not implemented yet. Revoking a mirror cannot erase data or copied chat
-  identity keys already on that device.
+  rejects new direct handshakes with that device on this installation. The
+  primary records revocation tombstones and sends a signed roster snapshot to
+  the remaining mirrors. Receiving mirrors verify the primary's Ed25519
+  signature before applying or forwarding a snapshot; on applying a
+  revocation, they remove queued deliveries for that device and close any
+  active connection to it. Only the primary can change the roster or pairing
+  key.
+- Revocation cannot force an offline or already-removed device to update,
+  erase data or copied chat identity keys, or prevent that device from using
+  the shared identity outside mirror sync. Re-adding a device through pairing
+  clears its revocation tombstone.
 - Trusted mirrors receive primary-authored, revisioned snapshots of the peer
   list, including any optional peer PSKs, plus only the shared settings the
-  primary selected. These snapshots are sent inside the authenticated
-  encrypted mirror channel; trusting a mirror grants it access to that peer
-  configuration.
+  primary selected. The primary signature authenticates the snapshot even
+  when it is forwarded by another mirror. Snapshots are also sent inside the
+  authenticated encrypted mirror channel; trusting a mirror grants it access
+  to that peer configuration.
 - No relay or NAT traversal is provided. The primary must be reachable at
   the address entered by the new device; on the public internet this may
   require a public address and port forwarding.

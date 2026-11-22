@@ -236,7 +236,13 @@ class SettingsDialog(QDialog):
 
     def _open_mirror_settings(self) -> None:
         dialog = MirrorSettingsDialog(
-            self._mirror_pairing_key, self._trusted_mirrors, self
+            self._mirror_pairing_key,
+            self._trusted_mirrors,
+            self,
+            can_manage=(
+                self._settings.device_id == self._settings.primary_device_id
+            ),
+            primary_device_id=self._settings.primary_device_id,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._mirror_pairing_key = dialog.pairing_key
@@ -365,12 +371,17 @@ class MirrorSettingsDialog(QDialog):
         pairing_key: str | None,
         trusted_mirrors: list[TrustedMirror],
         parent=None,
+        *,
+        can_manage: bool = True,
+        primary_device_id: str = "",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Mirror devices")
         self.resize(500, 560)
         self.pairing_key = pairing_key
         self.trusted_mirrors = list(trusted_mirrors)
+        self._can_manage = can_manage
+        self._primary_device_id = primary_device_id
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -385,11 +396,19 @@ class MirrorSettingsDialog(QDialog):
         description.setObjectName("muted")
         description.setWordWrap(True)
         layout.addWidget(description)
+        if not can_manage:
+            read_only_note = QLabel(
+                "Only the primary mirror device can pair or revoke devices."
+            )
+            read_only_note.setObjectName("muted")
+            read_only_note.setWordWrap(True)
+            layout.addWidget(read_only_note)
 
         self.mirror_list = QListWidget()
         self.mirror_list.currentItemChanged.connect(
             lambda current, _previous: self.revoke_mirror_btn.setEnabled(
-                current is not None
+                self._can_manage
+                and current is not None
                 and current.data(Qt.ItemDataRole.UserRole) is not None
             )
         )
@@ -406,6 +425,7 @@ class MirrorSettingsDialog(QDialog):
         self.generate_key_btn = QPushButton("Generate pairing key")
         self.generate_key_btn.setObjectName("primary")
         self.generate_key_btn.clicked.connect(self._generate_mirror_key)
+        self.generate_key_btn.setEnabled(can_manage)
         layout.addWidget(self.generate_key_btn)
         self.key_display = QLineEdit(self.pairing_key or "")
         self.key_display.setReadOnly(True)
@@ -416,9 +436,11 @@ class MirrorSettingsDialog(QDialog):
         key_actions = QHBoxLayout()
         self.copy_key_btn = QPushButton("Copy key")
         self.copy_key_btn.clicked.connect(self._copy_key)
+        self.copy_key_btn.setEnabled(can_manage)
         key_actions.addWidget(self.copy_key_btn)
         revoke_key_btn = QPushButton("Revoke pairing key")
         revoke_key_btn.clicked.connect(self._revoke_mirror_key)
+        revoke_key_btn.setEnabled(can_manage)
         key_actions.addWidget(revoke_key_btn)
         layout.addLayout(key_actions)
 
@@ -446,10 +468,13 @@ class MirrorSettingsDialog(QDialog):
             item = QListWidgetItem(
                 f"{mirror.label}\n{address}\nDevice ID: {mirror.device_id}"
             )
-            item.setData(Qt.ItemDataRole.UserRole, mirror.device_id)
+            if mirror.device_id != self._primary_device_id:
+                item.setData(Qt.ItemDataRole.UserRole, mirror.device_id)
             self.mirror_list.addItem(item)
 
     def _revoke_selected_mirror(self) -> None:
+        if not self._can_manage:
+            return
         item = self.mirror_list.currentItem()
         if item is None:
             return
@@ -474,6 +499,8 @@ class MirrorSettingsDialog(QDialog):
         self._render_mirrors()
 
     def _generate_mirror_key(self) -> None:
+        if not self._can_manage:
+            return
         self.pairing_key = generate_mirror_key()
         self.key_display.setText(self.pairing_key)
         QMessageBox.information(
@@ -489,5 +516,7 @@ class MirrorSettingsDialog(QDialog):
             QMessageBox.information(self, "Copied", "Pairing key copied.")
 
     def _revoke_mirror_key(self) -> None:
+        if not self._can_manage:
+            return
         self.pairing_key = None
         self.key_display.clear()

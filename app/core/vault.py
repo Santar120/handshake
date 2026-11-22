@@ -202,6 +202,7 @@ class Settings:
     primary_device_id: str = ""
     shared_settings: list[str] = field(default_factory=list)
     shared_state_version: int = 0
+    revoked_mirror_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.primary_device_id:
@@ -235,6 +236,7 @@ class Settings:
             "primary_device_id": self.primary_device_id,
             "shared_settings": list(self.shared_settings),
             "shared_state_version": self.shared_state_version,
+            "revoked_mirror_ids": list(self.revoked_mirror_ids),
         }
 
     @classmethod
@@ -273,6 +275,20 @@ class Settings:
         shared_state_version = d.get("shared_state_version", 0)
         if type(shared_state_version) is not int or shared_state_version < 0:
             raise ValueError("invalid shared state version")
+        revoked_mirror_ids = d.get("revoked_mirror_ids", [])
+        if (
+            not isinstance(revoked_mirror_ids, list)
+            or not all(
+                isinstance(device_id, str)
+                and len(device_id) == 32
+                and all(
+                    character in "0123456789abcdef"
+                    for character in device_id
+                )
+                for device_id in revoked_mirror_ids
+            )
+        ):
+            raise ValueError("invalid revoked mirror IDs")
         device_id = d.get("device_id") or new_device_id()
         trusted_mirrors = [
             TrustedMirror.from_dict(mirror) for mirror in mirrors
@@ -300,6 +316,7 @@ class Settings:
             primary_device_id=primary_device_id,
             shared_settings=list(dict.fromkeys(shared_settings)),
             shared_state_version=shared_state_version,
+            revoked_mirror_ids=list(dict.fromkeys(revoked_mirror_ids)),
         )
 
 
@@ -649,7 +666,11 @@ class Vault:
         for k, v in kwargs.items():
             if not hasattr(self.settings, k):
                 raise ValueError(f"unknown setting: {k}")
-            if k in {"primary_device_id", "shared_state_version"}:
+            if k in {
+                "primary_device_id",
+                "shared_state_version",
+                "revoked_mirror_ids",
+            }:
                 raise ValueError(f"{k} is managed internally")
             if k == "shared_settings" and (
                 not isinstance(v, list)
