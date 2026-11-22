@@ -33,6 +33,18 @@ QPushButton {
     border-radius: 6px;
     padding: 7px 14px;
 }
+QPushButton#navToggle {
+    padding: 4px;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+}
+QPushButton#navIdentity {
+    padding: 5px 8px;
+    min-height: 30px;
+    text-align: left;
+}
 QPushButton:hover { background-color: #2b2f37; }
 QPushButton:disabled { color: #5a5f68; background-color: #1b1e23; }
 QPushButton#primary {

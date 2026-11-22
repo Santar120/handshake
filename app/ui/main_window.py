@@ -5,8 +5,16 @@ from __future__ import annotations
 import json
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -39,15 +47,31 @@ from .settings_dialog import SettingsDialog
 from .theme import DARK_QSS
 
 
-class ClickableLabel(QLabel):
-    """A QLabel that emits a signal when clicked (used for the sidebar)."""
-
-    clicked = Signal()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(event)
+def _navigation_icon(kind: str) -> QIcon:
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(
+        QPen(
+            QColor("#e6e6e6"),
+            2,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+    )
+    if kind == "menu":
+        for y in (6, 12, 18):
+            painter.drawLine(4, y, 20, y)
+    else:
+        painter.drawEllipse(9, 3, 6, 6)
+        shoulders = QPainterPath()
+        shoulders.moveTo(4, 21)
+        shoulders.cubicTo(4, 16, 7, 13, 12, 13)
+        shoulders.cubicTo(17, 13, 20, 16, 20, 21)
+        painter.drawPath(shoulders)
+    painter.end()
+    return QIcon(pixmap)
 
 
 class ChatView(QWidget):
@@ -328,11 +352,26 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(10, 10, 10, 10)
         sl.setSpacing(8)
 
-        self._sidebar_toggle = QPushButton("«")
-        self._sidebar_toggle.setFixedWidth(28)
+        nav_row = QWidget()
+        nav_layout = QHBoxLayout(nav_row)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(6)
+        self._sidebar_toggle = QPushButton()
+        self._sidebar_toggle.setObjectName("navToggle")
+        self._sidebar_toggle.setIcon(_navigation_icon("menu"))
+        self._sidebar_toggle.setFixedSize(30, 30)
         self._sidebar_toggle.setToolTip("Minimize sidebar")
+        self._sidebar_toggle.setAccessibleName("Minimize sidebar")
         self._sidebar_toggle.clicked.connect(self._toggle_sidebar)
-        sl.addWidget(self._sidebar_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        nav_layout.addWidget(self._sidebar_toggle)
+        self._identity_button = QPushButton("My Identity")
+        self._identity_button.setObjectName("navIdentity")
+        self._identity_button.setIcon(_navigation_icon("account"))
+        self._identity_button.setToolTip("Open your Identity Card")
+        self._identity_button.setAccessibleName("My Identity")
+        self._identity_button.clicked.connect(self._show_identity_page)
+        nav_layout.addWidget(self._identity_button, 1)
+        sl.addWidget(nav_row)
 
         # All sidebar content lives in a container so it can be hidden when
         # the sidebar is minimized to a thin strip.
@@ -340,15 +379,6 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(self._sidebar_content)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(8)
-
-        me = ClickableLabel("My identity")
-        me.setObjectName("h2")
-        me.setCursor(Qt.CursorShape.PointingHandCursor)
-        me.setToolTip("Click to view and share your Identity Card")
-        me.clicked.connect(self._show_identity_page)
-        cl.addWidget(me)
-        self._me_card_holder = QVBoxLayout()
-        cl.addLayout(self._me_card_holder)
 
         peers_title = QLabel("Peers")
         peers_title.setObjectName("h2")
@@ -459,20 +489,11 @@ class MainWindow(QMainWindow):
         identity = self._core.identity
         if identity is None:
             return
-        for holder in (self._me_card_holder, self._identity_card_holder):
-            while holder.count():
-                item = holder.takeAt(0)
-                w = item.widget()
-                if w:
-                    w.deleteLater()
-        # Sidebar gets a compact label; identity page gets the full card.
-        me_label = ClickableLabel(f"{identity.alias}\n{identity.fingerprint_display}")
-        me_label.setObjectName("mono")
-        me_label.setWordWrap(True)
-        me_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        me_label.setToolTip("Click to view and share your Identity Card")
-        me_label.clicked.connect(self._show_identity_page)
-        self._me_card_holder.addWidget(me_label)
+        while self._identity_card_holder.count():
+            item = self._identity_card_holder.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
         port = self._core.settings().listen_port
         address = self._core.advertised_address() or None
         self._identity_card_holder.addWidget(
@@ -563,15 +584,23 @@ class MainWindow(QMainWindow):
         """Minimize the sidebar to a thin strip, or expand it back."""
         self._sidebar_collapsed = not self._sidebar_collapsed
         if self._sidebar_collapsed:
-            self._sidebar.setFixedWidth(40)
+            self._sidebar.setFixedWidth(80)
+            self._sidebar.layout().setContentsMargins(6, 10, 6, 10)
             self._sidebar_content.hide()
-            self._sidebar_toggle.setText("»")
+            self._identity_button.setText("")
+            self._identity_button.setFixedWidth(30)
+            self._identity_button.setToolTip("My Identity")
             self._sidebar_toggle.setToolTip("Expand sidebar")
+            self._sidebar_toggle.setAccessibleName("Expand sidebar")
         else:
             self._sidebar.setFixedWidth(280)
+            self._sidebar.layout().setContentsMargins(10, 10, 10, 10)
             self._sidebar_content.show()
-            self._sidebar_toggle.setText("«")
+            self._identity_button.setText("My Identity")
+            self._identity_button.setMinimumWidth(0)
+            self._identity_button.setMaximumWidth(16777215)
             self._sidebar_toggle.setToolTip("Minimize sidebar")
+            self._sidebar_toggle.setAccessibleName("Minimize sidebar")
 
     def _show_identity_page(self) -> None:
         """Return to the identity page (e.g. to reshare the card)."""
