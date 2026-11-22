@@ -8,8 +8,13 @@ Ed25519 signature proves key ownership.
 from __future__ import annotations
 
 import struct
+from typing import Literal
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
@@ -77,12 +82,32 @@ def canonical_hello_ack(msg: HelloMessage) -> bytes:
     return _canonical_hello(b"HELLO_ACK-v1", msg)
 
 
+def canonical_device_hello(msg: HelloMessage, is_ack: bool = False) -> bytes:
+    if msg.device_id is None or msg.device_pub is None:
+        raise ValueError("device ID and public key are required")
+    canonical = canonical_hello_ack(msg) if is_ack else canonical_hello(msg)
+    device_id = msg.device_id.encode("ascii")
+    return (
+        b"DEVICE-HELLO-v1"
+        + canonical
+        + struct.pack(">H", len(device_id))
+        + device_id
+        + msg.device_pub
+    )
+
+
 # ---------------------------------------------------------------------------
 # Building outgoing messages
 # ---------------------------------------------------------------------------
 
 
-def build_hello(identity: Identity, eph: X25519PrivateKey, psk: str | None) -> HelloMessage:
+def build_hello(
+    identity: Identity,
+    eph: X25519PrivateKey,
+    psk: str | None,
+    device_id: str | None = None,
+    device_signing_key: bytes | None = None,
+) -> HelloMessage:
     msg = HelloMessage(
         v=PROTOCOL_VERSION,
         alias=identity.alias,
@@ -94,10 +119,17 @@ def build_hello(identity: Identity, eph: X25519PrivateKey, psk: str | None) -> H
         sig=b"",
     )
     msg.sig = identity.sign(canonical_hello(msg))
+    _sign_device(msg, device_id, device_signing_key)
     return msg
 
 
-def build_hello_ack(identity: Identity, eph: X25519PrivateKey, psk: str | None) -> HelloMessage:
+def build_hello_ack(
+    identity: Identity,
+    eph: X25519PrivateKey,
+    psk: str | None,
+    device_id: str | None = None,
+    device_signing_key: bytes | None = None,
+) -> HelloMessage:
     msg = HelloMessage(
         v=PROTOCOL_VERSION,
         alias=identity.alias,
@@ -109,7 +141,24 @@ def build_hello_ack(identity: Identity, eph: X25519PrivateKey, psk: str | None) 
         sig=b"",
     )
     msg.sig = identity.sign(canonical_hello_ack(msg))
+    _sign_device(msg, device_id, device_signing_key, is_ack=True)
     return msg
+
+
+def _sign_device(
+    msg: HelloMessage,
+    device_id: str | None,
+    device_signing_key: bytes | None,
+    is_ack: bool = False,
+) -> None:
+    if device_id is None and device_signing_key is None:
+        return
+    if device_id is None or device_signing_key is None:
+        raise ValueError("device ID and signing key must be provided together")
+    private_key = Ed25519PrivateKey.from_private_bytes(device_signing_key)
+    msg.device_id = device_id
+    msg.device_pub = private_key.public_key().public_bytes_raw()
+    msg.device_sig = private_key.sign(canonical_device_hello(msg, is_ack))
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +200,29 @@ def verify_hello(
         raise HandshakeFailed(REJ_PSK_MISMATCH, "shared-secret flag mismatch")
 
 
+def verify_device_hello(
+    msg: HelloMessage,
+    expected_device_id: str,
+    expected_device_pub: bytes,
+    is_ack: bool = False,
+) -> None:
+    """Verify that a known device signed this HELLO/HELLO_ACK."""
+    if (
+        msg.device_id != expected_device_id
+        or msg.device_pub != expected_device_pub
+        or msg.device_sig is None
+    ):
+        raise HandshakeFailed(REJ_UNKNOWN_PEER, "mirror device is not trusted")
+    try:
+        Ed25519PublicKey.from_public_bytes(expected_device_pub).verify(
+            msg.device_sig, canonical_device_hello(msg, is_ack)
+        )
+    except (InvalidSignature, ValueError) as exc:
+        raise HandshakeFailed(
+            REJ_BAD_SIGNATURE, "device signature verification failed"
+        ) from exc
+
+
 # ---------------------------------------------------------------------------
 # Key derivation
 # ---------------------------------------------------------------------------
@@ -167,8 +239,8 @@ def derive_session(
 
     ``prefix_a`` / ``prefix_b`` are the two direction-specific nonce prefixes
     (see ``derive_nonce_prefixes``). Both sides derive the identical tuple;
-    each side then picks its send/receive prefixes by fingerprint order
-    (see ``channel_prefixes_for``).
+    each side then picks its send/receive prefixes by fingerprint order, or
+    by connection role when both installations have the same fingerprint.
     """
     peer_eph = X25519PublicKey.from_public_bytes(peer_eph_pub)
     eph_shared = local_eph.exchange(peer_eph)
@@ -178,14 +250,25 @@ def derive_session(
 
 
 def channel_prefixes_for(
-    fp_local: bytes, fp_peer: bytes, prefix_a: bytes, prefix_b: bytes
+    fp_local: bytes,
+    fp_peer: bytes,
+    prefix_a: bytes,
+    prefix_b: bytes,
+    role: Literal["dialer", "listener"],
 ) -> tuple[bytes, bytes]:
     """Return (send_prefix, recv_prefix) for this side of the session.
 
     The side whose fingerprint sorts first sends with ``prefix_a`` and
-    receives with ``prefix_b``; the other side does the reverse. This is
-    deterministic, so both sides agree without exchanging anything.
+    receives with ``prefix_b``; the other side does the reverse. Mirrored
+    installations have the same fingerprint, so use the TCP role to assign
+    distinct directions in that case.
     """
     if fp_local < fp_peer:
         return prefix_a, prefix_b
-    return prefix_b, prefix_a
+    if fp_local > fp_peer:
+        return prefix_b, prefix_a
+    if role == "dialer":
+        return prefix_a, prefix_b
+    if role == "listener":
+        return prefix_b, prefix_a
+    raise ValueError(f"unknown connection role: {role}")

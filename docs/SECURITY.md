@@ -51,6 +51,41 @@ Per-connection:
   during the handshake with a clear reason.
 - A wrong PSK surfaces as a `keycheck` mismatch → "shared secret mismatch".
 
+## First-run mirror pairing
+
+- The primary generates a random 160-bit pairing key. It is entered on the
+  new device and used as a PSK; the key itself is never sent over the
+  network.
+- While the key is active, the primary may complete a handshake with an
+  otherwise unknown identity only if that identity proves possession of the
+  key. The primary still prompts the user before sending the identity bundle.
+- The key is one-time: it is cleared after the primary successfully sends
+  the bundle, can be revoked in Settings, and is omitted from exported and
+  mirrored bundles. The vault's regular PIN policy protects it at rest.
+- The bundle contains the primary's long-term identity. If the primary vault
+  has a PIN, the bundle is encrypted with that vault key and the receiver
+  must enter the PIN. If no PIN is configured, the bundle is plaintext inside
+  the encrypted connection.
+- Each installation has a random device ID and an Ed25519 signing key,
+  distinct from the shared chat identity. A mirror proves its device key
+  during a same-identity handshake; the private device key uses the vault's
+  at-rest protection (encrypted when a PIN is set) and is excluded from
+  identity bundles. The public key is stored in the trusted-mirror roster.
+- Same-identity handshakes are accepted only when the remote device key
+  matches the local trusted-mirror roster. Removing an entry therefore
+  rejects new direct handshakes with that device on this installation.
+  Cross-device revocation propagation and ending already-open sessions are
+  not implemented yet. Revoking a mirror cannot erase data or copied chat
+  identity keys already on that device.
+- Trusted mirrors receive primary-authored, revisioned snapshots of the peer
+  list, including any optional peer PSKs, plus only the shared settings the
+  primary selected. These snapshots are sent inside the authenticated
+  encrypted mirror channel; trusting a mirror grants it access to that peer
+  configuration.
+- No relay or NAT traversal is provided. The primary must be reachable at
+  the address entered by the new device; on the public internet this may
+  require a public address and port forwarding.
+
 ## Fingerprint
 
 First 160 bits of `SHA-256(x25519_pub || ed25519_pub)`, 8 groups of 4

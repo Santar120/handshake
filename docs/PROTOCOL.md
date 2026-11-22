@@ -80,12 +80,23 @@ provide forward secrecy; long-term keys are never used for key exchange.
      "fingerprint": "ABCD ...",
      "eph_pub": "<b64 32 bytes>",
      "psk_flag": true,
-     "sig": "<b64 Ed25519 signature>"
+     "sig": "<b64 Ed25519 signature>",
+     "device_id": "<optional per-install ID>",
+     "device_pub": "<optional b64 per-install Ed25519 public key>",
+     "device_sig": "<optional signature by the per-install key>"
    }
    ```
 
    `sig` = Ed25519 signature (with the dialer's long-term Ed25519 key) over
    the canonical serialization (§5).
+   Current installs also include the optional device fields. `device_sig`
+   signs `b"DEVICE-HELLO-v1" || canonical_hello || u16be(len(device_id)) ||
+   device_id || device_pub` (using the HELLO or HELLO_ACK canonical form as
+   appropriate). A mirror connection whose long-term fingerprint matches the
+   local identity is accepted only when this signature matches a public key
+   in the local trusted-mirror roster. The per-install private key is not
+   copied in identity bundles. Older clients may omit the optional fields for
+   ordinary, distinct-identity peer connections.
 3. **Listener** verifies, in order:
    1. `v == 1`.
    2. `x25519` + `ed25519` match a **configured peer** (public-key
@@ -106,7 +117,10 @@ provide forward secrecy; long-term keys are never used for key exchange.
      "fingerprint": "WXYZ ...",
      "eph_pub": "<b64 32 bytes>",
      "psk_flag": true,
-     "sig": "<b64>"
+     "sig": "<b64>",
+     "device_id": "<optional per-install ID>",
+     "device_pub": "<optional b64 per-install Ed25519 public key>",
+     "device_sig": "<optional signature by the per-install key>"
    }
    ```
 
@@ -138,9 +152,12 @@ provide forward secrecy; long-term keys are never used for key exchange.
    prefix_b = HKDF-SHA256(session_key, info = b"handshake-v1-nonce-b", length = 8)
    ```
 
-   The side whose fingerprint sorts **first** sends with `prefix_a` and
-   receives with `prefix_b`; the other side does the reverse. Distinct
-   prefixes per direction guarantee the two directions never share a nonce.
+   If fingerprints differ, the side whose fingerprint sorts **first** sends
+   with `prefix_a` and receives with `prefix_b`; the other side does the
+   reverse. If both installs share the same identity fingerprint (a mirror),
+   the dialer sends with `prefix_a` and receives with `prefix_b`, and the
+   listener does the reverse. Distinct prefixes per direction guarantee the
+   two directions never share a nonce.
 6. **Key confirmation.** Each side computes
    `key_check = SHA-256(session_key)[:16]`. The **first encrypted frame**
    each side sends is a `keycheck` control message carrying its
@@ -212,6 +229,24 @@ HELLO_ACK: b"HELLO_ACK-v1" || ... (same fields)
 | `connect`  | `alias`                 | "I'm connected" notice |
 | `disconnect` | —                     | clean close notice |
 | `rotate`   | `new_card` (text)       | key-rotation notice |
+| `sync_request` | `device_id`, `session_id` | begin an authenticated mirror sync session |
+| `sync_event` | `device_id`, `session_id`, `event_id`, `peer`, `envelope` | deliver one archived message to an authenticated mirror |
+| `sync_ack` | `device_id`, `session_id`, `event_id` | acknowledge durable receipt of a sync event |
+| `sync_done` | `device_id`, `session_id` | signal that this device has sent its current backlog |
+
+Sync control messages are accepted only on an authenticated same-identity
+connection, and their device and session IDs must match that connection.
+Message events are persisted and deduplicated before they are acknowledged;
+unacknowledged events remain in the encrypted per-device outbox for a later
+connection.
+
+An event envelope may also have `type: "sync_state"`. Its sequence number is
+the primary device's monotonically increasing shared-state revision, and its
+payload is a complete snapshot containing `author_device_id`, the peer list,
+the explicitly selected shared-setting names, and values for those settings.
+Mirrors accept snapshots only from the configured primary device and apply
+only revisions newer than their stored revision. Peer credentials in a
+snapshot are sent only inside the encrypted, trusted-mirror channel.
 
 ## 8. Heartbeats & drop detection
 
@@ -231,6 +266,9 @@ DISCONNECTED → CONNECTING → HANDSHAKE → CONNECTED → CLOSING → DISCONNE
 - `CONNECTED`: data channel up.
 - `CLOSING`: either side initiated close; `disconnect` control sent best-effort.
 - Any state → `DISCONNECTED` on error/timeout.
+
+The dialer/listener roles also disambiguate encrypted channel directions
+when two mirrored installs share the same long-term identity fingerprint.
 
 ## 10. Versioning
 

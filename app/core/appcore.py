@@ -8,8 +8,11 @@ methods. All state (vault, archive, listener, dialer) lives here.
 from __future__ import annotations
 
 import asyncio
+import binascii
 import logging
+import math
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,17 +20,56 @@ from PySide6.QtCore import QObject, Signal
 
 from ..core.addresses import best_address, detect_lan_ip
 from ..core.archive import Archive
-from ..core.crypto import HandshakeError, fingerprint_parse
+from ..core.crypto import HandshakeError, b64_decode, fingerprint_parse
 from ..core.identity import Identity, PeerIdentity, new_identity, parse_card
 from ..core.paths import archive_dir, vault_path
-from ..core.vault import Peer, Settings, Vault, VaultError
+from ..core.vault import (
+    DEFAULT_LISTEN_PORT,
+    Peer,
+    SHAREABLE_SETTINGS,
+    Settings,
+    TrustedMirror,
+    Vault,
+    VaultError,
+)
 from ..net.dialer import Dialer
 from ..net.discovery import Discovery
 from ..net.listener import Listener
-from ..protocol.messages import CTL_MIRROR, TYPE_CONTROL, TYPE_TEXT, Envelope
+from ..protocol.messages import (
+    CTL_MIRROR,
+    CTL_MIRROR_REQUEST,
+    CTL_SYNC_ACK,
+    CTL_SYNC_DONE,
+    CTL_SYNC_EVENT,
+    CTL_SYNC_REQUEST,
+    TYPE_CONTROL,
+    TYPE_SYNC_STATE,
+    TYPE_TEXT,
+    Envelope,
+)
 from ..protocol.states import ConnState
 
 log = logging.getLogger(__name__)
+
+
+def _is_device_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 32
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _is_message_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 22
+        and all(
+            character
+            in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            for character in value
+        )
+    )
 
 
 class AppCore(QObject):
@@ -38,9 +80,13 @@ class AppCore(QObject):
     error = Signal(str)  # human-readable error
     # LAN discovery: (alias, fingerprint_display, host, port, beacon_text)
     peer_discovered = Signal(str, str, str, int, str)
+    peers_changed = Signal()
+    settings_changed = Signal()
     discovery_stopped = Signal()
     # A peer sent us its identity bundle (add-device mirror). Source fp display.
     mirror_received = Signal(str)
+    # An unconfigured device authenticated with the mirror key and asks permission.
+    mirror_requested = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -58,6 +104,32 @@ class AppCore(QObject):
         self._stopped = False
         # (source_fp_display, bundle_text) when a mirror is awaiting confirm.
         self._pending_mirror: tuple[str, str] | None = None
+        self._pending_mirror_source_device_id: str | None = None
+        self._pending_mirror_source_device_public_key: str | None = None
+        self._pending_mirror_source_host: str | None = None
+        self._pending_mirror_source_port: int | None = None
+        self._mirror_auth_peers: set[str] = set()
+        self._mirror_request_device_ids: dict[str, str] = {}
+        self._mirror_request_device_public_keys: dict[str, str] = {}
+        self._mirror_request_addresses: dict[str, tuple[str, int]] = {}
+        self._mirror_setup_listen_port: int | None = None
+        self._mirror_setup_device_id: str | None = None
+        self._mirror_setup_signing_key: bytes | None = None
+        self._mirror_setup_primary_host: str | None = None
+        self._mirror_setup_primary_port: int | None = None
+        self._mirror_sync_task: asyncio.Task | None = None
+        self._mirror_sync_requested = False
+        self._mirror_sync_connect_all = False
+        self._sync_session_tasks: dict[
+            tuple[str, str], asyncio.Task
+        ] = {}
+        self._sync_ack_waiters: dict[
+            tuple[str, str, str], asyncio.Future[None]
+        ] = {}
+        self._sync_done_waiters: dict[
+            tuple[str, str], asyncio.Future[None]
+        ] = {}
+        self._sync_done_received: set[tuple[str, str]] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -102,6 +174,9 @@ class AppCore(QObject):
         # Both stop() methods close their connections AND await the
         # per-connection tasks, so nothing is left pending when the loop
         # closes (no "Event loop is closed" / "Task was destroyed" noise).
+        if self._mirror_sync_task is not None and not self._mirror_sync_task.done():
+            self._mirror_sync_task.cancel()
+            await asyncio.gather(self._mirror_sync_task, return_exceptions=True)
         if self.dialer is not None:
             await self.dialer.stop()
         if self.listener is not None:
@@ -138,6 +213,55 @@ class AppCore(QObject):
         self._adopt_vault(vault)
         return identity
 
+    def start_mirror_setup(self) -> None:
+        """Prepare an ephemeral identity for first-run mirror setup.
+
+        This identity is never written to disk; it exists only to complete
+        the authenticated channel before the primary's bundle is received.
+        """
+        identity = new_identity("Temporary mirror device")
+        device_settings = Settings()
+        self._mirror_setup_listen_port = DEFAULT_LISTEN_PORT
+        self._mirror_setup_device_id = device_settings.device_id
+        self._mirror_setup_signing_key = bytes.fromhex(
+            device_settings.device_signing_key
+        )
+        self.dialer = Dialer(
+            identity,
+            on_message=self._on_message,
+            on_state=self._on_state,
+            on_closed=self._on_closed,
+            device_id=self._mirror_setup_device_id,
+            device_signing_key=self._mirror_setup_signing_key,
+            device_listen_port=self._mirror_setup_listen_port,
+        )
+
+    def connect_mirror(self, host: str, port: int, pairing_key: str) -> None:
+        """Connect this first-run device to a primary using the pairing key."""
+        if self.dialer is None or self.vault is not None:
+            raise RuntimeError("mirror setup is not active")
+        if self._mirror_setup_device_id is None:
+            raise RuntimeError("mirror setup has no device identifier")
+        self._mirror_setup_primary_host = host
+        self._mirror_setup_primary_port = port
+        self._run(
+            self.dialer.connect_mirror(
+                host, port, pairing_key, self._mirror_setup_device_id
+            )
+        )
+
+    def cancel_mirror_setup(self) -> None:
+        """Close a first-run mirror connection without creating a vault."""
+        self.reject_mirror()
+        if self.dialer is not None:
+            self._run(self.dialer.stop())
+            self.dialer = None
+        self._mirror_setup_listen_port = None
+        self._mirror_setup_device_id = None
+        self._mirror_setup_signing_key = None
+        self._mirror_setup_primary_host = None
+        self._mirror_setup_primary_port = None
+
     def unlock(self, pin: str | None) -> Identity:
         vault = Vault.open(vault_path(), pin)
         self._adopt_vault(vault)
@@ -172,6 +296,12 @@ class AppCore(QObject):
             on_message=self._on_message,
             on_state=self._on_state,
             on_closed=self._on_closed,
+            device_id=vault.settings.device_id,
+            device_signing_key=bytes.fromhex(
+                vault.settings.device_signing_key
+            ),
+            device_listen_port=vault.settings.listen_port,
+            trusted_mirror_lookup=self._trusted_mirror_by_id,
         )
         self.listener = Listener(
             vault.identity,
@@ -179,9 +309,16 @@ class AppCore(QObject):
             on_message=self._on_message,
             on_state=self._on_state,
             on_closed=self._on_closed,
+            device_id=vault.settings.device_id,
+            device_signing_key=bytes.fromhex(
+                vault.settings.device_signing_key
+            ),
+            device_listen_port=vault.settings.listen_port,
+            trusted_mirror_lookup=self._trusted_mirror_by_id,
         )
         self._run(self.listener.start("0.0.0.0", vault.settings.listen_port))
         self._ensure_lan_ip()
+        self._schedule_mirror_sync(connect_all=True)
 
     def _ensure_lan_ip(self) -> None:
         """Auto-fill the LAN IP on first launch so the Identity Card has a
@@ -205,7 +342,31 @@ class AppCore(QObject):
         for peer in self.vault.peers:
             if peer.x25519_pub == x25519_pub and peer.ed25519_pub == ed25519_pub:
                 return peer
+        pairing_key = self.vault.settings.mirror_pairing_key
+        if pairing_key:
+            peer = Peer(
+                alias="New mirror device",
+                x25519_pub=x25519_pub,
+                ed25519_pub=ed25519_pub,
+                host="",
+                port=0,
+                psk=pairing_key,
+            )
+            self._mirror_auth_peers.add(peer.fingerprint_display)
+            return peer
         return None
+
+    def _trusted_mirror_by_id(self, device_id: str) -> TrustedMirror | None:
+        if self.vault is None:
+            return None
+        return next(
+            (
+                mirror
+                for mirror in self.vault.settings.trusted_mirrors
+                if mirror.device_id == device_id
+            ),
+            None,
+        )
 
     # -- identity ----------------------------------------------------------
 
@@ -246,6 +407,8 @@ class AppCore(QObject):
     def add_peer(self, card_text: str, host: str, port: int, psk: str | None) -> Peer:
         """Parse an Identity Card and store the peer. Raises on bad card."""
         assert self.vault is not None
+        if self.vault.settings.device_id != self.vault.settings.primary_device_id:
+            raise ValueError("Only the primary mirror device can change shared peers")
         peer_id = parse_card(card_text)
         peer = Peer(
             alias=peer_id.alias,
@@ -256,14 +419,56 @@ class AppCore(QObject):
             psk=psk or None,
         )
         self.vault.add_peer(peer)
+        self._queue_shared_state_snapshot()
         return peer
 
     def remove_peer(self, fingerprint_display: str) -> None:
         assert self.vault is not None
-        self.vault.remove_peer(fingerprint_parse(fingerprint_display))
+        if self.vault.settings.device_id != self.vault.settings.primary_device_id:
+            raise ValueError("Only the primary mirror device can change shared peers")
+        fingerprint = fingerprint_parse(fingerprint_display)
+        existed = self.vault.find_peer_by_fingerprint(fingerprint) is not None
+        self.vault.remove_peer(fingerprint)
+        if existed:
+            self._queue_shared_state_snapshot()
 
     def peers(self) -> list[Peer]:
         return list(self.vault.peers) if self.vault else []
+
+    def _queue_shared_state_snapshot(self) -> None:
+        if self.vault is None or self.archive is None or self.identity is None:
+            return
+        settings = self.vault.settings
+        if settings.device_id != settings.primary_device_id:
+            return
+        settings.shared_state_version += 1
+        shared_settings = list(settings.shared_settings)
+        envelope = Envelope(
+            type=TYPE_SYNC_STATE,
+            sender=self.identity.fingerprint_display,
+            seq=settings.shared_state_version,
+            ts=time.time(),
+            payload={
+                "author_device_id": settings.device_id,
+                "peers": [peer.to_dict() for peer in self.vault.peers],
+                "shared_settings": shared_settings,
+                "values": {
+                    name: getattr(settings, name)
+                    for name in shared_settings
+                },
+            },
+        )
+        self.vault.save()
+        device_ids = [
+            mirror.device_id for mirror in settings.trusted_mirrors
+        ]
+        self.archive.queue_sync_event(
+            self.identity.fingerprint_display,
+            envelope.__dict__,
+            device_ids,
+        )
+        if device_ids:
+            self._schedule_mirror_sync()
 
     # -- LAN discovery -----------------------------------------------------
 
@@ -340,6 +545,8 @@ class AppCore(QObject):
     def disconnect(self, fingerprint_display: str) -> None:
         if self.dialer is not None:
             self._run(self.dialer.disconnect(fingerprint_display))
+        if self.listener is not None:
+            self._run(self.listener.disconnect(fingerprint_display))
 
     def is_connected(self, fingerprint_display: str) -> bool:
         if self.dialer is not None:
@@ -372,7 +579,11 @@ class AppCore(QObject):
         # so the conversation restores with the correct sides on resume.
         if self.archive is not None and self.vault is not None:
             if self.vault.settings.archive_enabled:
-                self.archive.append(fingerprint_display, env.__dict__)
+                is_new = self.archive.append(fingerprint_display, env.__dict__)
+            else:
+                is_new = self.archive.mark_sync_seen(env.id)
+            if is_new:
+                self._queue_message_sync(fingerprint_display, env)
         return env
 
     async def _send_envelope(self, conn, env: Envelope) -> None:
@@ -387,12 +598,207 @@ class AppCore(QObject):
             return self.listener.connection_for(fingerprint_display)
         return None
 
+    def _connection_for_device(
+        self, device_id: str, session_id: str | None = None
+    ):
+        connections = []
+        if self.dialer is not None:
+            connections.extend(self.dialer.connections)
+        if self.listener is not None:
+            connections.extend(self.listener.connections)
+        return next(
+            (
+                conn
+                for conn in connections
+                if conn.remote_device_id == device_id
+                and (
+                    session_id is None or conn.sync_session_id == session_id
+                )
+                and conn.state == ConnState.CONNECTED
+            ),
+            None,
+        )
+
     # -- archive -----------------------------------------------------------
 
     def load_history(self, fingerprint_display: str) -> list[dict]:
         if self.archive is None:
             return []
         return self.archive.load(fingerprint_display)
+
+    def _queue_message_sync(self, peer: str, envelope: Envelope) -> None:
+        if self.archive is None or self.vault is None:
+            return
+        device_ids = [
+            mirror.device_id for mirror in self.vault.settings.trusted_mirrors
+        ]
+        self.archive.queue_sync_event(peer, envelope.__dict__, device_ids)
+        if device_ids:
+            self._schedule_mirror_sync()
+
+    def _schedule_mirror_sync(self, connect_all: bool = False) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+
+        def start_if_idle() -> None:
+            self._mirror_sync_requested = True
+            self._mirror_sync_connect_all |= connect_all
+            if self._mirror_sync_task is None or self._mirror_sync_task.done():
+                self._mirror_sync_task = asyncio.create_task(
+                    self._run_mirror_sync()
+                )
+
+        try:
+            loop.call_soon_threadsafe(start_if_idle)
+        except RuntimeError:
+            log.debug("mirror sync scheduling skipped because the loop stopped")
+
+    async def _run_mirror_sync(self) -> None:
+        while self._mirror_sync_requested:
+            connect_all = self._mirror_sync_connect_all
+            self._mirror_sync_requested = False
+            self._mirror_sync_connect_all = False
+            await self._flush_mirror_sync(connect_all)
+
+    async def _flush_mirror_sync(self, connect_all: bool = False) -> None:
+        if self.archive is None or self.vault is None or self.dialer is None:
+            return
+        for mirror in list(self.vault.settings.trusted_mirrors):
+            if self._trusted_mirror_by_id(mirror.device_id) is None:
+                continue
+            if not mirror.host or not mirror.port:
+                continue
+            pending = self.archive.pending_sync_events(mirror.device_id)
+            if not pending and not connect_all:
+                continue
+            peer = Peer(
+                alias=mirror.label,
+                x25519_pub=self.vault.identity.x25519_pub,
+                ed25519_pub=self.vault.identity.ed25519_pub,
+                host=mirror.host,
+                port=mirror.port,
+            )
+            conn = self._connection_for_device(mirror.device_id)
+            owns_connection = conn is None
+            try:
+                if conn is None:
+                    conn = await self.dialer.connect(peer)
+                await conn.wait_connected()
+                session_id = await conn.wait_sync_session()
+                if conn.remote_device_id != mirror.device_id:
+                    raise HandshakeError(
+                        f"connected to an unexpected mirror at {mirror.host}"
+                    )
+                await self._start_sync_session(
+                    conn, mirror, session_id
+                )
+            except (
+                HandshakeError,
+                OSError,
+                asyncio.TimeoutError,
+                ConnectionError,
+            ) as exc:
+                log.info(
+                    "mirror sync to %s remains queued: %s",
+                    mirror.device_id,
+                    exc,
+                )
+            finally:
+                if owns_connection:
+                    await self.dialer.disconnect(
+                        self.vault.identity.fingerprint_display
+                    )
+
+    async def _start_sync_session(
+        self, conn, mirror: TrustedMirror, session_id: str
+    ) -> None:
+        key = (mirror.device_id, session_id)
+        task = self._sync_session_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._run_sync_session(conn, mirror, session_id)
+            )
+            self._sync_session_tasks[key] = task
+        await task
+
+    async def _run_sync_session(
+        self, conn, mirror: TrustedMirror, session_id: str
+    ) -> None:
+        done_key = (mirror.device_id, session_id)
+        pending = []
+        try:
+            if self.archive is None or self.vault is None:
+                log.warning(
+                    "cannot run mirror sync session for %s without an archive and vault",
+                    mirror.device_id,
+                )
+                return
+            pending = self.archive.pending_sync_events(mirror.device_id)
+            for event in pending:
+                if self._trusted_mirror_by_id(mirror.device_id) is None:
+                    break
+                event_id = event["event_id"]
+                waiter = asyncio.get_running_loop().create_future()
+                self._sync_ack_waiters[
+                    (mirror.device_id, event_id, session_id)
+                ] = waiter
+                outgoing = Envelope.control(
+                    self.vault.identity.fingerprint_display,
+                    0,
+                    CTL_SYNC_EVENT,
+                    device_id=self.vault.settings.device_id,
+                    event_id=event_id,
+                    session_id=session_id,
+                    peer=event["peer"],
+                    envelope=event["envelope"],
+                )
+                await conn.send_envelope(outgoing)
+                await asyncio.wait_for(waiter, timeout=15.0)
+                self.archive.acknowledge_sync_event(
+                    mirror.device_id, event_id
+                )
+            remote_done_received = done_key in self._sync_done_received
+            if remote_done_received:
+                self._sync_done_received.discard(done_key)
+            done_waiter = asyncio.get_running_loop().create_future()
+            if not remote_done_received:
+                self._sync_done_waiters[done_key] = done_waiter
+            done = Envelope.control(
+                self.vault.identity.fingerprint_display,
+                0,
+                CTL_SYNC_DONE,
+                device_id=self.vault.settings.device_id,
+                session_id=session_id,
+            )
+            await conn.send_envelope(done)
+            if not remote_done_received:
+                await asyncio.wait_for(done_waiter, timeout=15.0)
+        except (
+            HandshakeError,
+            OSError,
+            asyncio.TimeoutError,
+            ConnectionError,
+        ) as exc:
+            log.info(
+                "mirror sync to %s remains queued: %s",
+                mirror.device_id,
+                exc,
+            )
+        except Exception:
+            log.exception("mirror sync session with %s failed", mirror.device_id)
+        finally:
+            for event in pending:
+                waiter = self._sync_ack_waiters.pop(
+                    (mirror.device_id, event["event_id"], session_id), None
+                )
+                if waiter is not None and not waiter.done():
+                    waiter.cancel()
+            done_waiter = self._sync_done_waiters.pop(done_key, None)
+            if done_waiter is not None and not done_waiter.done():
+                done_waiter.cancel()
+            self._sync_done_received.discard(done_key)
+            self._sync_session_tasks.pop(done_key, None)
 
     # -- settings ----------------------------------------------------------
 
@@ -402,14 +808,62 @@ class AppCore(QObject):
 
     def update_settings(self, **kwargs) -> None:
         assert self.vault is not None
+        settings = self.vault.settings
+        if {"primary_device_id", "shared_state_version"} & kwargs.keys():
+            raise ValueError("primary mirror state is managed internally")
+        is_primary = settings.device_id == settings.primary_device_id
+        requested_shared = kwargs.get("shared_settings", settings.shared_settings)
+        if not is_primary and (
+            requested_shared != settings.shared_settings
+            or (
+                "archive_enabled" in settings.shared_settings
+                and kwargs.get("archive_enabled", settings.archive_enabled)
+                != settings.archive_enabled
+            )
+        ):
+            raise ValueError(
+                "Only the primary mirror device can change shared settings"
+            )
+        old_shared_settings = list(settings.shared_settings)
+        old_shared_values = {
+            name: getattr(settings, name)
+            for name in old_shared_settings
+        }
         old_port = self.vault.settings.listen_port
+        old_mirror_ids = {
+            mirror.device_id for mirror in self.vault.settings.trusted_mirrors
+        }
         self.vault.update_settings(**kwargs)
+        shared_changed = is_primary and (
+            old_shared_settings != settings.shared_settings
+            or any(
+                old_shared_values.get(name) != getattr(settings, name)
+                for name in set(old_shared_settings) | set(settings.shared_settings)
+            )
+        )
+        if shared_changed:
+            self._queue_shared_state_snapshot()
         new_port = self.vault.settings.listen_port
+        new_mirror_ids = {
+            mirror.device_id for mirror in self.vault.settings.trusted_mirrors
+        }
+        added_mirror_ids = new_mirror_ids - old_mirror_ids
+        for device_id in old_mirror_ids - new_mirror_ids:
+            if self.archive is not None:
+                self.archive.revoke_sync_device(device_id)
+            self._schedule_coroutine(self._disconnect_trusted_mirror(device_id))
+        if added_mirror_ids:
+            self._schedule_mirror_sync(connect_all=True)
         # A port change requires restarting the listener (peers must update
         # their address for this install).
         if new_port != old_port and self.listener is not None:
             self._run(self.listener.stop())
             self._run(self.listener.start("0.0.0.0", new_port))
+
+    async def _disconnect_trusted_mirror(self, device_id: str) -> None:
+        conn = self._connection_for_device(device_id)
+        if conn is not None:
+            await conn.close("mirror revoked")
 
     # -- export / import ----------------------------------------------------
 
@@ -438,7 +892,7 @@ class AppCore(QObject):
 
     # -- add a second device (mirror over the encrypted channel) -----------
 
-    def mirror_to(self, fingerprint_display: str) -> None:
+    def mirror_to(self, fingerprint_display: str) -> bool:
         """Send this device's full bundle (identity, peers, settings,
         history) to a connected peer so it can become a mirror of us.
 
@@ -450,22 +904,91 @@ class AppCore(QObject):
         conn = self._connection_for(fingerprint_display)
         if conn is None:
             self.error.emit("not connected to that peer")
-            return
+            return False
         archive = self.archive.list_files() if self.archive is not None else {}
         bundle = self.vault.export_bundle(archive)
         env = Envelope.control(
-            self.identity.fingerprint_display, 0, CTL_MIRROR, bundle=bundle
+            self.identity.fingerprint_display,
+            0,
+            CTL_MIRROR,
+            bundle=bundle,
+            device_id=self.vault.settings.device_id,
+            device_public_key=self.vault.settings.device_public_key,
+            host=self.advertised_address(),
+            listen_port=self.vault.settings.listen_port,
         )
         try:
             self._run(self._send_envelope(conn, env))
         except Exception as exc:
             self.error.emit(f"mirror failed: {exc}")
+            return False
+        return True
+
+    def approve_mirror(self, fingerprint_display: str) -> bool:
+        """Send a bundle after a user approves an authenticated mirror request."""
+        device_id = self._mirror_request_device_ids.get(fingerprint_display)
+        device_public_key = self._mirror_request_device_public_keys.get(
+            fingerprint_display
+        )
+        address = self._mirror_request_addresses.get(fingerprint_display)
+        if (
+            self.vault is None
+            or not self.vault.settings.mirror_pairing_key
+            or fingerprint_display not in self._mirror_auth_peers
+            or not _is_device_id(device_id)
+            or not self._is_device_public_key(device_public_key)
+            or address is None
+        ):
+            self._mirror_auth_peers.discard(fingerprint_display)
+            self._mirror_request_device_ids.pop(fingerprint_display, None)
+            self._mirror_request_device_public_keys.pop(fingerprint_display, None)
+            self._mirror_request_addresses.pop(fingerprint_display, None)
+            self.error.emit("mirror request is no longer authorized")
+            self.disconnect(fingerprint_display)
+            return False
+        authorized_peers = set(self._mirror_auth_peers)
+        mirror = TrustedMirror(
+            device_id=device_id,
+            label=f"Mirror {device_id[:8]}",
+            fingerprint_display=self.vault.identity.fingerprint_display,
+            device_public_key=device_public_key,
+            host=address[0],
+            port=address[1],
+        )
+        previous_mirrors = list(self.vault.settings.trusted_mirrors)
+        self.vault.settings.trusted_mirrors = [
+            item
+            for item in previous_mirrors
+            if item.device_id != device_id
+        ]
+        self.vault.settings.trusted_mirrors.append(mirror)
+        self.vault.save()
+        if self.mirror_to(fingerprint_display):
+            self._mirror_auth_peers.clear()
+            self._mirror_request_device_ids.clear()
+            self._mirror_request_device_public_keys.clear()
+            self._mirror_request_addresses.clear()
+            self.vault.settings.mirror_pairing_key = None
+            self.vault.save()
+            for other_fp in authorized_peers - {fingerprint_display}:
+                self.disconnect(other_fp)
+            return True
+        self.vault.settings.trusted_mirrors = previous_mirrors
+        self.vault.save()
+        return False
+
+    def reject_mirror_request(self, fingerprint_display: str) -> None:
+        self._mirror_auth_peers.discard(fingerprint_display)
+        self._mirror_request_device_ids.pop(fingerprint_display, None)
+        self._mirror_request_device_public_keys.pop(fingerprint_display, None)
+        self._mirror_request_addresses.pop(fingerprint_display, None)
+        self.disconnect(fingerprint_display)
 
     def pending_mirror(self) -> tuple[str, str] | None:
         """The (source fp display, bundle text) awaiting confirmation, if any."""
         return self._pending_mirror
 
-    def accept_mirror(self, pin: str | None) -> None:
+    def accept_mirror(self, pin: str | None) -> bool:
         """Replace this device's identity with the pending mirror bundle.
 
         The current (throwaway) identity is discarded; the device becomes a
@@ -473,23 +996,79 @@ class AppCore(QObject):
         """
         if self._pending_mirror is None:
             self.error.emit("no mirror to accept")
-            return
+            return False
         source_fp, bundle = self._pending_mirror
-        self._pending_mirror = None
+        source_device_id = self._pending_mirror_source_device_id
+        source_device_public_key = self._pending_mirror_source_device_public_key
         try:
             vault = Vault.import_bundle(
                 bundle, vault_path(), pin, archive_dir(), replace=True
             )
         except VaultError as exc:
             self.error.emit(f"mirror failed: {exc}")
-            return
+            return False
+        self._pending_mirror = None
+        self._pending_mirror_source_device_id = None
+        self._pending_mirror_source_device_public_key = None
+        if self._mirror_setup_device_id is not None:
+            vault.settings.device_id = self._mirror_setup_device_id
+        if self._mirror_setup_signing_key is not None:
+            vault.settings.device_signing_key = (
+                self._mirror_setup_signing_key.hex()
+            )
+        if _is_device_id(source_device_id):
+            vault.settings.primary_device_id = source_device_id
+        if (
+            _is_device_id(source_device_id)
+            and self._is_device_public_key(source_device_public_key)
+        ):
+            vault.settings.trusted_mirrors = [
+                mirror
+                for mirror in vault.settings.trusted_mirrors
+                if mirror.device_id != source_device_id
+            ]
+            vault.settings.trusted_mirrors.append(
+                TrustedMirror(
+                    device_id=source_device_id,
+                    label="Primary device",
+                    fingerprint_display=source_fp,
+                    device_public_key=source_device_public_key,
+                    host=(
+                        self._mirror_setup_primary_host
+                        or self._pending_mirror_source_host
+                        or ""
+                    ),
+                    port=(
+                        self._mirror_setup_primary_port
+                        or self._pending_mirror_source_port
+                        or 0
+                    ),
+                )
+            )
+        if self._mirror_setup_listen_port is not None:
+            vault.settings.listen_port = self._mirror_setup_listen_port
+        vault.save()
+        self._mirror_setup_device_id = None
+        self._mirror_setup_signing_key = None
+        self._mirror_setup_listen_port = None
+        self._mirror_setup_primary_host = None
+        self._mirror_setup_primary_port = None
         self._run(self.shutdown())
         self._adopt_vault(vault)
+        self._schedule_mirror_sync(connect_all=True)
         self.state_changed.emit("imported", "device mirrored")
+        return True
 
     def reject_mirror(self) -> None:
         """Discard a pending mirror without changing this device."""
+        pending = self._pending_mirror
         self._pending_mirror = None
+        self._pending_mirror_source_device_id = None
+        self._pending_mirror_source_device_public_key = None
+        self._pending_mirror_source_host = None
+        self._pending_mirror_source_port = None
+        if pending is not None:
+            self.disconnect(pending[0])
 
     # -- callbacks from the network layer (loop thread) --------------------
 
@@ -497,16 +1076,434 @@ class AppCore(QObject):
         if env.type == TYPE_TEXT:
             if self.archive is not None and self.vault is not None:
                 if self.vault.settings.archive_enabled:
-                    self.archive.append(fp, env.__dict__)
+                    is_new = self.archive.append(fp, env.__dict__)
+                else:
+                    is_new = self.archive.mark_sync_seen(env.id)
+                if is_new:
+                    self._queue_message_sync(fp, env)
         elif env.type == TYPE_CONTROL and env.payload.get("subtype") == CTL_MIRROR:
             # A peer is offering to mirror us. Hold the bundle until the
             # user confirms (accepting replaces this device's identity).
             self._pending_mirror = (fp, env.payload.get("bundle", ""))
+            device_id = env.payload.get("device_id")
+            self._pending_mirror_source_device_id = (
+                device_id if _is_device_id(device_id) else None
+            )
+            device_public_key = env.payload.get("device_public_key")
+            self._pending_mirror_source_device_public_key = (
+                device_public_key
+                if self._is_device_public_key(device_public_key)
+                else None
+            )
+            source_host = env.payload.get("host")
+            source_port = env.payload.get("listen_port")
+            self._pending_mirror_source_host = (
+                source_host if isinstance(source_host, str) else None
+            )
+            self._pending_mirror_source_port = (
+                source_port
+                if type(source_port) is int and 1 <= source_port <= 65535
+                else None
+            )
             self.mirror_received.emit(fp)
+        elif (
+            env.type == TYPE_CONTROL
+            and env.payload.get("subtype") == CTL_SYNC_EVENT
+        ):
+            self._receive_sync_event(fp, env)
+            return
+        elif (
+            env.type == TYPE_CONTROL
+            and env.payload.get("subtype") == CTL_SYNC_ACK
+        ):
+            self._receive_sync_ack(fp, env)
+            return
+        elif (
+            env.type == TYPE_CONTROL
+            and env.payload.get("subtype") == CTL_SYNC_REQUEST
+        ):
+            self._receive_sync_request(fp, env)
+            return
+        elif (
+            env.type == TYPE_CONTROL
+            and env.payload.get("subtype") == CTL_SYNC_DONE
+        ):
+            self._receive_sync_done(fp, env)
+            return
+        elif (
+            env.type == TYPE_CONTROL
+            and env.payload.get("subtype") == CTL_MIRROR_REQUEST
+            and fp in self._mirror_auth_peers
+        ):
+            device_id = env.payload.get("device_id")
+            device_public_key = env.payload.get("device_public_key")
+            listen_port = env.payload.get("listen_port")
+            connection = self._connection_for(fp)
+            remote_host = (
+                connection.peer.host
+                if connection is not None and connection.peer is not None
+                else ""
+            )
+            if _is_device_id(device_id) and self._is_device_public_key(
+                device_public_key
+            ) and type(listen_port) is int and 1 <= listen_port <= 65535 and remote_host:
+                self._mirror_request_device_ids[fp] = device_id
+                self._mirror_request_device_public_keys[fp] = device_public_key
+                self._mirror_request_addresses[fp] = (remote_host, listen_port)
+                self.mirror_requested.emit(fp)
+            else:
+                self._mirror_auth_peers.discard(fp)
+                self._mirror_request_device_ids.pop(fp, None)
+                self._mirror_request_device_public_keys.pop(fp, None)
+                self._mirror_request_addresses.pop(fp, None)
+                self.error.emit("mirror request has invalid device credentials")
         self.message_received.emit(fp, env)
+
+    def _receive_sync_event(self, fp: str, env: Envelope) -> None:
+        if self.vault is None or self.archive is None:
+            return
+        payload = env.payload
+        source_device_id = payload.get("device_id")
+        event_id = payload.get("event_id")
+        session_id = payload.get("session_id")
+        peer = payload.get("peer")
+        message = payload.get("envelope")
+        mirror = (
+            self._trusted_mirror_by_id(source_device_id)
+            if isinstance(source_device_id, str)
+            else None
+        )
+        is_text = isinstance(message, dict) and message.get("type") == TYPE_TEXT
+        is_shared_state = (
+            isinstance(message, dict)
+            and message.get("type") == TYPE_SYNC_STATE
+        )
+        shared_state = (
+            self._parse_shared_state_snapshot(message)
+            if is_shared_state
+            else None
+        )
+        if (
+            mirror is None
+            or mirror.fingerprint_display != fp
+            or fp != self.vault.identity.fingerprint_display
+            or env.sender != fp
+            or source_device_id == self.vault.settings.device_id
+            or not _is_message_id(event_id)
+            or not _is_message_id(session_id)
+            or not isinstance(peer, str)
+            or not isinstance(message, dict)
+            or message.get("id") != event_id
+            or not (is_text or is_shared_state)
+            or not isinstance(message.get("sender"), str)
+            or type(message.get("seq")) is not int
+            or message.get("seq") < 1
+            or type(message.get("ts")) not in (int, float)
+            or not math.isfinite(message["ts"])
+            or message.get("group") is not None
+            and not isinstance(message.get("group"), str)
+            or not isinstance(message.get("payload"), dict)
+            or (is_text and not isinstance(message["payload"].get("text"), str))
+            or (
+                is_shared_state
+                and (
+                    shared_state is None
+                    or peer != self.vault.identity.fingerprint_display
+                    or message.get("sender")
+                    != self.vault.identity.fingerprint_display
+                )
+            )
+        ):
+            log.warning("rejected invalid sync event from %s", fp)
+            return
+        try:
+            peer_fp = fingerprint_parse(peer)
+            sender_fp = fingerprint_parse(message["sender"])
+        except ValueError:
+            log.warning("rejected sync event with invalid message fingerprints")
+            return
+        if sender_fp not in (peer_fp, self.vault.identity.fingerprint):
+            log.warning("rejected sync event with inconsistent message sender")
+            return
+        forward_event = False
+        if is_shared_state:
+            if message["seq"] <= self.vault.settings.shared_state_version:
+                self.archive.mark_sync_seen(event_id)
+            else:
+                assert shared_state is not None
+                old_peers = list(self.vault.peers)
+                old_shared_settings = list(self.vault.settings.shared_settings)
+                old_shared_values = {
+                    name: getattr(self.vault.settings, name)
+                    for name in old_shared_settings
+                }
+                peers, shared_settings, values = shared_state
+                self.vault.peers = peers
+                self.vault.settings.shared_settings = shared_settings
+                self.vault.settings.shared_state_version = message["seq"]
+                for name, value in values.items():
+                    setattr(self.vault.settings, name, value)
+                self.vault.save()
+                self.archive.mark_sync_seen(event_id)
+                if old_peers != peers:
+                    self.peers_changed.emit()
+                if (
+                    old_shared_settings != shared_settings
+                    or any(
+                        old_shared_values.get(name) != getattr(
+                            self.vault.settings, name
+                        )
+                        for name in set(old_shared_settings) | set(shared_settings)
+                    )
+                ):
+                    self.settings_changed.emit()
+                removed_peers = {
+                    item.fingerprint_display for item in old_peers
+                } - {item.fingerprint_display for item in peers}
+                for fingerprint in removed_peers:
+                    conn = self._connection_for(fingerprint)
+                    if conn is not None:
+                        self._schedule_coroutine(
+                            conn.close("peer removed from primary device")
+                        )
+                forward_event = True
+        elif self.vault.settings.archive_enabled:
+            is_new = self.archive.append(peer, message)
+            forward_event = is_new
+        else:
+            is_new = self.archive.mark_sync_seen(event_id)
+            forward_event = is_new
+        if forward_event and is_text:
+            synced_envelope = Envelope(
+                type=message["type"],
+                sender=message["sender"],
+                seq=int(message.get("seq", 0)),
+                ts=float(message.get("ts", 0.0)),
+                payload=message["payload"],
+                group=message.get("group"),
+                id=event_id,
+            )
+            self.message_received.emit(peer, synced_envelope)
+        if forward_event:
+            other_devices = [
+                item.device_id
+                for item in self.vault.settings.trusted_mirrors
+                if item.device_id != source_device_id
+            ]
+            self.archive.queue_sync_event(
+                peer, message, other_devices, exclude_device_id=source_device_id
+            )
+            if other_devices:
+                self._schedule_mirror_sync()
+        self._schedule_coroutine(
+            self._send_sync_ack(source_device_id, event_id, session_id)
+        )
+
+    def _parse_shared_state_snapshot(
+        self, message: dict
+    ) -> tuple[list[Peer], list[str], dict[str, Any]] | None:
+        if self.vault is None:
+            return None
+        payload = message.get("payload")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("author_device_id")
+            != self.vault.settings.primary_device_id
+        ):
+            return None
+        peer_data = payload.get("peers")
+        shared_settings = payload.get("shared_settings")
+        values = payload.get("values")
+        if (
+            not isinstance(peer_data, list)
+            or not isinstance(shared_settings, list)
+            or not all(
+                isinstance(name, str) and name in SHAREABLE_SETTINGS
+                for name in shared_settings
+            )
+            or len(set(shared_settings)) != len(shared_settings)
+            or not isinstance(values, dict)
+            or set(values) != set(shared_settings)
+        ):
+            return None
+        if any(
+            name == "archive_enabled" and type(values[name]) is not bool
+            for name in shared_settings
+        ):
+            return None
+        peers = []
+        seen_fingerprints: set[str] = set()
+        try:
+            for item in peer_data:
+                if not isinstance(item, dict):
+                    return None
+                if (
+                    not isinstance(item.get("alias"), str)
+                    or not isinstance(item.get("x25519_pub"), str)
+                    or not isinstance(item.get("ed25519_pub"), str)
+                    or not isinstance(item.get("host"), str)
+                    or type(item.get("port")) is not int
+                    or not 0 <= item["port"] <= 65535
+                    or (
+                        item.get("psk") is not None
+                        and not isinstance(item.get("psk"), str)
+                    )
+                ):
+                    return None
+                peer = Peer.from_dict(item)
+                if (
+                    not isinstance(peer.alias, str)
+                    or not isinstance(peer.host, str)
+                    or not 0 <= peer.port <= 65535
+                    or len(peer.x25519_pub) != 32
+                    or len(peer.ed25519_pub) != 32
+                    or peer.fingerprint == self.vault.identity.fingerprint
+                    or peer.fingerprint_display in seen_fingerprints
+                ):
+                    return None
+                seen_fingerprints.add(peer.fingerprint_display)
+                peers.append(peer)
+        except (binascii.Error, KeyError, TypeError, ValueError):
+            return None
+        return peers, list(shared_settings), values
+
+    def _receive_sync_ack(self, fp: str, env: Envelope) -> None:
+        if self.vault is None:
+            return
+        device_id = env.payload.get("device_id")
+        event_id = env.payload.get("event_id")
+        session_id = env.payload.get("session_id")
+        mirror = (
+            self._trusted_mirror_by_id(device_id)
+            if isinstance(device_id, str)
+            else None
+        )
+        if (
+            mirror is None
+            or mirror.fingerprint_display != fp
+            or env.sender != fp
+            or not _is_message_id(event_id)
+            or not _is_message_id(session_id)
+        ):
+            log.warning("rejected invalid sync acknowledgement from %s", fp)
+            return
+        waiter = self._sync_ack_waiters.get((device_id, event_id, session_id))
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _receive_sync_request(self, fp: str, env: Envelope) -> None:
+        if self.vault is None:
+            return
+        device_id = env.payload.get("device_id")
+        session_id = env.payload.get("session_id")
+        mirror = (
+            self._trusted_mirror_by_id(device_id)
+            if isinstance(device_id, str)
+            else None
+        )
+        conn = (
+            self._connection_for_device(device_id, session_id)
+            if isinstance(device_id, str) and isinstance(session_id, str)
+            else None
+        )
+        if (
+            mirror is None
+            or mirror.fingerprint_display != fp
+            or fp != self.vault.identity.fingerprint_display
+            or env.sender != fp
+            or not _is_message_id(session_id)
+            or conn is None
+        ):
+            log.warning("rejected invalid sync request from %s", fp)
+            return
+        if self.archive is None or conn is None:
+            log.warning("cannot start mirror sync session from %s", fp)
+            return
+        self._schedule_coroutine(
+            self._start_sync_session(conn, mirror, session_id)
+        )
+
+    def _receive_sync_done(self, fp: str, env: Envelope) -> None:
+        if self.vault is None:
+            return
+        device_id = env.payload.get("device_id")
+        session_id = env.payload.get("session_id")
+        mirror = (
+            self._trusted_mirror_by_id(device_id)
+            if isinstance(device_id, str)
+            else None
+        )
+        if (
+            mirror is None
+            or mirror.fingerprint_display != fp
+            or env.sender != fp
+            or not _is_message_id(session_id)
+        ):
+            log.warning("rejected invalid sync completion from %s", fp)
+            return
+        done_key = (device_id, session_id)
+        waiter = self._sync_done_waiters.get(done_key)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+        else:
+            self._sync_done_received.add(done_key)
+
+    async def _send_sync_ack(
+        self, device_id: str, event_id: str, session_id: str
+    ) -> None:
+        conn = self._connection_for_device(device_id, session_id)
+        if conn is None:
+            log.warning("cannot acknowledge sync event: mirror disconnected")
+            return
+        assert self.identity is not None and self.vault is not None
+        ack = Envelope.control(
+            self.identity.fingerprint_display,
+            0,
+            CTL_SYNC_ACK,
+            device_id=self.vault.settings.device_id,
+            event_id=event_id,
+            session_id=session_id,
+        )
+        try:
+            await conn.send_envelope(ack)
+        except (ConnectionError, OSError) as exc:
+            log.info("could not acknowledge sync event %s: %s", event_id, exc)
+
+    def _schedule_coroutine(self, coro) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            coro.close()
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            loop.create_task(coro)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, loop)
 
     def _on_state(self, fp: str, state: str) -> None:
         self.state_changed.emit(fp, state)
+        if (
+            self.identity is not None
+            and fp == self.identity.fingerprint_display
+            and state == ConnState.CONNECTED.value
+        ):
+            self._schedule_mirror_sync()
 
     def _on_closed(self, fp: str, reason: str | None) -> None:
+        self._mirror_auth_peers.discard(fp)
+        self._mirror_request_device_ids.pop(fp, None)
+        self._mirror_request_device_public_keys.pop(fp, None)
+        self._mirror_request_addresses.pop(fp, None)
         self.connection_lost.emit(fp, reason or "connection lost")
+
+    @staticmethod
+    def _is_device_public_key(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        try:
+            return len(b64_decode(value)) == 32
+        except (binascii.Error, ValueError, TypeError):
+            return False

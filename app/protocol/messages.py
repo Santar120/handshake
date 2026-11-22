@@ -13,6 +13,7 @@ TYPE_TEXT = "text"
 TYPE_TYPING = "typing"
 TYPE_CONTROL = "control"
 TYPE_MEDIA = "media"  # Phase 2+
+TYPE_SYNC_STATE = "sync_state"
 
 # Control subtypes
 CTL_KEYCHECK = "keycheck"
@@ -22,6 +23,11 @@ CTL_CONNECT = "connect"
 CTL_DISCONNECT = "disconnect"
 CTL_ROTATE = "rotate"
 CTL_MIRROR = "mirror"
+CTL_MIRROR_REQUEST = "mirror_request"
+CTL_SYNC_EVENT = "sync_event"
+CTL_SYNC_ACK = "sync_ack"
+CTL_SYNC_REQUEST = "sync_request"
+CTL_SYNC_DONE = "sync_done"
 
 
 def new_message_id() -> str:

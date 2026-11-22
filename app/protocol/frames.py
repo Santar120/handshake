@@ -39,6 +39,9 @@ class HelloMessage:
     eph_pub: bytes
     psk_flag: bool
     sig: bytes
+    device_id: str | None = None
+    device_pub: bytes | None = None
+    device_sig: bytes | None = None
 
     def to_json_bytes(self) -> bytes:
         from ..core.crypto import b64_encode
@@ -53,6 +56,12 @@ class HelloMessage:
             "psk_flag": self.psk_flag,
             "sig": b64_encode(self.sig),
         }
+        if self.device_id is not None:
+            doc["device_id"] = self.device_id
+        if self.device_pub is not None:
+            doc["device_pub"] = b64_encode(self.device_pub)
+        if self.device_sig is not None:
+            doc["device_sig"] = b64_encode(self.device_sig)
         return json.dumps(doc, sort_keys=True).encode("utf-8")
 
     @classmethod
@@ -69,6 +78,17 @@ class HelloMessage:
             eph_pub=b64_decode(doc["eph_pub"]),
             psk_flag=bool(doc["psk_flag"]),
             sig=b64_decode(doc["sig"]),
+            device_id=doc.get("device_id"),
+            device_pub=(
+                b64_decode(doc["device_pub"])
+                if doc.get("device_pub") is not None
+                else None
+            ),
+            device_sig=(
+                b64_decode(doc["device_sig"])
+                if doc.get("device_sig") is not None
+                else None
+            ),
         )
 
 

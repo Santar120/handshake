@@ -360,14 +360,14 @@ class MainWindow(QMainWindow):
         cl.addWidget(self._peer_list, 1)
 
         btn_row = QHBoxLayout()
-        add_btn = QPushButton("Add peer")
-        add_btn.setObjectName("primary")
-        add_btn.clicked.connect(self._add_peer)
-        rotate_btn = QPushButton("Rotate keys")
-        rotate_btn.setObjectName("danger")
-        rotate_btn.clicked.connect(self._rotate_keys)
-        btn_row.addWidget(add_btn)
-        btn_row.addWidget(rotate_btn)
+        self._add_peer_btn = QPushButton("Add peer")
+        self._add_peer_btn.setObjectName("primary")
+        self._add_peer_btn.clicked.connect(self._add_peer)
+        self._rotate_btn = QPushButton("Rotate keys")
+        self._rotate_btn.setObjectName("danger")
+        self._rotate_btn.clicked.connect(self._rotate_keys)
+        btn_row.addWidget(self._add_peer_btn)
+        btn_row.addWidget(self._rotate_btn)
         cl.addLayout(btn_row)
 
         self._discover_btn = QPushButton("Find peers on this network")
@@ -378,6 +378,7 @@ class MainWindow(QMainWindow):
         )
         self._discover_btn.clicked.connect(self._toggle_discovery)
         cl.addWidget(self._discover_btn)
+        self._update_primary_controls()
 
         settings_btn = QPushButton("Settings")
         settings_btn.clicked.connect(self._open_settings)
@@ -413,8 +414,10 @@ class MainWindow(QMainWindow):
         core.connection_lost.connect(self._on_lost)
         core.error.connect(self._on_error)
         core.peer_discovered.connect(self._on_peer_discovered)
+        core.peers_changed.connect(self.refresh_peers)
         core.discovery_stopped.connect(self._on_discovery_stopped)
         core.mirror_received.connect(self._on_mirror_received)
+        core.mirror_requested.connect(self._on_mirror_requested)
 
         # -- screen lock ------------------------------------------------------
         # Re-lock when the OS screen locks (e.g. laptop lid closed / screen
@@ -550,13 +553,35 @@ class MainWindow(QMainWindow):
             return
         menu = QMenu(self)
         props_action = menu.addAction("Properties…")
-        menu.addSeparator()
-        remove_action = menu.addAction("Remove peer")
+        remove_action = None
+        if self._is_primary_device():
+            menu.addSeparator()
+            remove_action = menu.addAction("Remove peer")
         chosen = menu.exec(self._peer_list.mapToGlobal(pos))
         if chosen is props_action:
             self._show_peer_properties(peer)
-        elif chosen is remove_action:
+        elif remove_action is not None and chosen is remove_action:
             self._remove_peer(peer)
+
+    def _is_primary_device(self) -> bool:
+        vault = self._core.vault
+        return (
+            vault is not None
+            and vault.settings.device_id == vault.settings.primary_device_id
+        )
+
+    def _update_primary_controls(self) -> None:
+        is_primary = self._is_primary_device()
+        for control in (
+            self._add_peer_btn,
+            self._rotate_btn,
+            self._discover_btn,
+        ):
+            control.setEnabled(is_primary)
+            if not is_primary:
+                control.setToolTip(
+                    "Only the primary mirror device can change shared peers."
+                )
 
     def _show_peer_properties(self, peer: Peer) -> None:
         """Show a peer's identity details (fingerprint, address, transport)."""
@@ -681,6 +706,9 @@ class MainWindow(QMainWindow):
                     public_ip=dlg._settings.public_ip,
                     lan_ip=dlg._settings.lan_ip,
                     custom_url=dlg._settings.custom_url,
+                    mirror_pairing_key=dlg._settings.mirror_pairing_key,
+                    trusted_mirrors=dlg._settings.trusted_mirrors,
+                    shared_settings=dlg._settings.shared_settings,
                 )
             self._update_statusbar()
 
@@ -688,6 +716,7 @@ class MainWindow(QMainWindow):
         """Refresh the UI after an identity bundle was imported."""
         self.refresh_identity()
         self.refresh_peers()
+        self._update_primary_controls()
         self._update_statusbar()
         QMessageBox.information(
             self,
@@ -726,22 +755,18 @@ class MainWindow(QMainWindow):
         )
         source_name = source.alias if source else "another device"
 
-        pin: str | None = None
         try:
             doc = json.loads(bundle)
-        except Exception:
-            doc = {}
-        if doc.get("encrypted"):
-            pin, ok = QInputDialog.getText(
+            if not isinstance(doc, dict):
+                raise ValueError("the bundle root is not an object")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            self._core.reject_mirror()
+            QMessageBox.warning(
                 self,
-                "Device PIN",
-                f"{source_name} is PIN-protected. Enter its PIN:",
-                QLineEdit.EchoMode.Password,
+                "Mirror failed",
+                "The received identity bundle is invalid.",
             )
-            if not ok:
-                self._core.reject_mirror()
-                return
-
+            return
         answer = QMessageBox.question(
             self,
             "Add this device as a mirror",
@@ -754,8 +779,44 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             self._core.reject_mirror()
             return
-        self._core.accept_mirror(pin)
-        self._after_import()
+        if doc.get("encrypted"):
+            while self._core.pending_mirror() is not None:
+                pin, ok = QInputDialog.getText(
+                    self,
+                    "Device PIN",
+                    f"{source_name} is PIN-protected. Enter its PIN:",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    self._core.reject_mirror()
+                    return
+                if self._core.accept_mirror(pin):
+                    self._after_import()
+                    return
+                QMessageBox.warning(
+                    self,
+                    "Mirror failed",
+                    "Could not open the bundle. Check the PIN and try again, "
+                    "or cancel to stop mirroring.",
+                )
+        elif self._core.accept_mirror(None):
+            self._after_import()
+
+    def _on_mirror_requested(self, device_fp: str) -> None:
+        """A pairing-key-authenticated first-run device asks to mirror us."""
+        answer = QMessageBox.question(
+            self,
+            "Mirror request",
+            "A new device has the mirror pairing key and wants to clone this "
+            "device's identity, peers, settings and chat history.\n\n"
+            "Allow this device to mirror?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._core.approve_mirror(device_fp)
+        else:
+            self._core.reject_mirror_request(device_fp)
 
     # -- lock ----------------------------------------------------------------
 

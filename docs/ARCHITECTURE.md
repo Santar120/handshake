@@ -61,7 +61,7 @@ Rules that keep the layers honest:
 | File | Role |
 | --- | --- |
 | `appcore.py` | The bridge. Owns the vault, archive, dialer, listener, discovery. Runs a dedicated asyncio loop on a background thread; the UI talks to it through Qt signals (thread-safe) and coroutine-wrapping helpers (`_run` = `run_coroutine_threadsafe`). All lifecycle (onboard, unlock, connect, send, mirror) goes through here. |
-| `vault.py` | `Vault` = the on-disk identity store (`vault.json`): identity, peers, settings, and the vault key. `create` / `open` / `save`, `export_bundle` / `import_bundle` (full identity + history transfer), `rotate_identity`. A PIN-protected vault derives its key from the PIN (Argon2id → AES-256-GCM); a PIN-less vault stores the key in the file. |
+| `vault.py` | `Vault` = the on-disk identity store (`vault.json`): identity, peers, settings, per-install device ID/signing key, and the trusted-mirror roster. `create` / `open` / `save`, `export_bundle` / `import_bundle` (full identity + history transfer), `rotate_identity`. A PIN-protected vault derives its key from the PIN (Argon2id → AES-256-GCM); a PIN-less vault stores the key in the file. |
 | `identity.py` | `Identity` (long-term X25519 + Ed25519 keypair, alias, fingerprint, signing) and `PeerIdentity` (a peer's public half). Also `parse_card` — turns an Identity Card (text or QR) into a `PeerIdentity`. |
 | `crypto.py` | All key material: `derive_vault_key` (PIN → vault key), `derive_session_key` (ECDH + fingerprints + optional PSK → session key), `derive_nonce_prefixes`, `key_check`, plus the raw AEAD primitives (X25519, Ed25519, ChaCha20-Poly1305, AES-256-GCM). |
 | `archive.py` | `Archive` — SQLite (`archive/archive.db`), one row per message, each row AES-256-GCM encrypted with the vault key. Every envelope carries a globally unique message id (the "GRID"), so inserts are idempotent (`INSERT OR IGNORE`) — re-deliveries and future syncs can't duplicate. Legacy JSON archives auto-migrate on first open. |
@@ -92,8 +92,8 @@ Rules that keep the layers honest:
 | File | Role |
 | --- | --- |
 | `main_window.py` | `MainWindow` (shell: peer list, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box). The only UI file that talks to `AppCore` directly. |
-| `settings_dialog.py` | Settings, peers, export/import bundle, and "Add a second device…" (mirror). |
-| `onboarding.py` | First-run: choose alias + optional PIN. |
+| `settings_dialog.py` | Settings and export/import backup; mirror pairing and the trusted-mirror roster are grouped in a dedicated subpage. |
+| `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
 | `add_peer_dialog.py` | Paste/scan an Identity Card, set host/port/PSK. |
 | `identity_card_widget.py` | Shows this device's card + QR. |
@@ -107,9 +107,13 @@ Rules that keep the layers honest:
 1. `QApplication` + `AppCore.start()` (spawns the asyncio loop thread).
 2. No vault → onboarding dialog → `core.onboard(alias, pin)`.
    Vault exists → lock dialog → `core.unlock(pin)`.
-3. Both paths end in `_adopt_vault(vault)`: builds the `Archive`,
+3. Creating an identity and unlocking an existing one end in
+   `_adopt_vault(vault)`: builds the `Archive`,
    `Dialer`, and `Listener` (bound to the configured port), auto-fills the
    LAN IP, and shows `MainWindow`.
+4. On the mirror path, the new device uses a temporary in-memory identity
+   to connect; after approval and bundle import, it adopts the imported
+   vault and opens the main window without creating a throwaway profile.
 
 ### Connecting to a peer
 
@@ -124,9 +128,11 @@ UI: core.connect(fp)
       → CONNECTED
 ```
 
-Inbound connections follow the same path through `Listener`; the peer is
-resolved by public keys (`AppCore._lookup_peer`), so an unknown peer is
-rejected before any key material is derived.
+Inbound connections follow the same path through `Listener`; known peers
+are resolved by public keys (`AppCore._lookup_peer`). An unknown identity
+is accepted for handshake only while a mirror pairing key is configured,
+and must prove possession of that key before the primary prompts for
+approval. Otherwise it is rejected.
 
 ### Sending a message
 
@@ -157,28 +163,39 @@ handled locally); `rotate` and `mirror` are forwarded to `AppCore`
 (`mirror` is handled; `rotate` is a stub for future use — key rotation
 today is local-only via `AppCore.rotate_keys`).
 
-### Adding a second device (mirror)
+### First-run mirror pairing
 
 ```
-Source: Settings → "Add a second device…"
-  → core.mirror_to(fp)
-    → vault.export_bundle(archive.list_files())
-      (AES-256-GCM with the vault key if PIN-protected, else plaintext)
-    → Envelope.control(CTL_MIRROR, bundle=...) over the encrypted channel
+Primary: Settings → generate/copy pairing key
+  → persist the 160-bit key in vault settings
+  → unknown inbound identity can authenticate with this key as the PSK
+  → encrypted CTL_MIRROR_REQUEST includes the new installation's device ID
+  → UI approval
+  → register that device in the trusted-mirror roster
+  → send CTL_MIRROR with the full identity bundle
+  → clear the one-time pairing key after successful send
 
-Receiver: AppCore._on_message stores (fp, bundle) as _pending_mirror
-  → mirror_received signal
-    → UI asks for the source PIN (if the bundle is encrypted) + confirms
-      → core.accept_mirror(pin)
-        → Vault.import_bundle(..., replace=True)
-          (validates/decrypts BEFORE touching the existing vault)
-        → shutdown() + _adopt_vault(new vault)
-          → device is now a full copy: same keys, peers, settings, history
+New device: first-run onboarding → enter primary address + pairing key
+  → create a temporary identity and installation ID in memory
+  → dial out and prove the pairing key through the handshake/key check
+  → wait for the primary's approval and encrypted bundle
+  → prompt for the primary's vault PIN when the bundle is encrypted
+  → Vault.import_bundle(..., replace=True)
+      (validates/decrypts before changing local data; wrong PIN keeps the
+       bundle pending for retry)
+  → keep this device's listen port and installation ID, record the
+    primary in the trusted-mirror roster, discard the temporary identity,
+    and adopt the imported vault
 ```
 
-Because both devices share the same identity keys, they can connect to the
-same peers. (Conflict handling for two live mirrors is a planned item —
-see PLAN.md.)
+The pairing key is not included in the exported/transferred bundle. The
+primary must be reachable at the entered address; no relay or NAT traversal
+service is implemented. Because both devices share the same identity keys,
+they can connect to the same peers. Conflict handling for two live mirrors
+is still planned — see PLAN.md. Same-identity mirror handshakes require the
+remote per-install signing key to match the trusted roster. Event
+synchronization and cross-device revocation propagation are not implemented
+yet.
 
 ## Where things connect (the seams)
 
@@ -203,10 +220,18 @@ see PLAN.md.)
 
 ```
 $HANDSHAKE_HOME/            (default: ~/.config/handshake/)
-├── vault.json              identity, peers, settings, vault key
+├── vault.json              identity, peers, settings, primary/device IDs, trusted mirrors
 └── archive/
     └── archive.db          SQLite, one encrypted row per message
 ```
+
+Trusted mirrors receive versioned full snapshots of the primary's peer list
+and opted-in shared settings through the encrypted per-device sync outbox.
+Listen ports, advertised addresses, and unselected preferences remain local.
+
+When the primary has a mirror pairing key, it is stored with vault settings
+and protected by the same vault PIN policy. The one-time key is excluded from
+identity bundles.
 
 ## Testing notes
 

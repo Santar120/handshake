@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from app.core.archive import Archive
-from app.core.crypto import VaultError
+from app.core.crypto import b64_encode, VaultError
 from app.core.identity import new_identity
-from app.core.vault import Peer, Vault
+from app.core.vault import Peer, TrustedMirror, Vault
 
 
 def _peer(alias: str = "Peer") -> Peer:
@@ -186,6 +186,47 @@ def test_bundle_replace_corrupt_bundle_preserves_existing(tmp_path: Path):
     assert Vault.open(dst / "vault.json", None).identity.alias == "Existing"
 
 
+def test_bundle_replace_malformed_payload_preserves_existing(tmp_path: Path):
+    dst = tmp_path / "dst"
+    src = tmp_path / "src"
+    dst.mkdir()
+    src.mkdir()
+    existing = Vault.create(dst / "vault.json", new_identity("Existing"), None)
+    source = _make_vault(src, None)
+    malformed_archive = json.loads(
+        source.export_bundle(
+            {"AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH": [{"ts": []}]}
+        )
+    )
+    malformed_bundles = (
+        {
+            "magic": "HANDSHAKE-BUNDLE",
+            "version": 1,
+            "encrypted": False,
+            "plain": [],
+        },
+        {
+            "magic": "HANDSHAKE-BUNDLE",
+            "version": 1,
+            "encrypted": True,
+            "salt": [],
+            "data": [],
+        },
+        malformed_archive,
+    )
+
+    for malformed in malformed_bundles:
+        with pytest.raises(VaultError):
+            Vault.import_bundle(
+                json.dumps(malformed),
+                dst / "vault.json",
+                "123456",
+                dst / "archive",
+                replace=True,
+            )
+        assert Vault.open(dst / "vault.json", None).identity.alias == "Existing"
+
+
 def test_bundle_rejects_non_bundle_file(tmp_path: Path):
     dst = tmp_path / "dst"
     dst.mkdir()
@@ -211,6 +252,31 @@ def test_bundle_empty_archive(tmp_path: Path):
     restored = Vault.import_bundle(text, dst / "vault.json", None, dst / "archive")
     assert restored.identity.fingerprint == vault.identity.fingerprint
     assert not (dst / "archive").exists()
+
+
+def test_bundle_uses_a_new_device_id_and_keeps_mirror_roster(tmp_path: Path):
+    source = Vault.create(tmp_path / "source.json", new_identity("Alice"), None)
+    source.settings.trusted_mirrors = [
+        TrustedMirror(
+            device_id="a" * 32,
+            label="Laptop",
+            fingerprint_display="AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH",
+            device_public_key=b64_encode(b"\x01" * 32),
+        )
+    ]
+    source.save()
+    bundle = source.export_bundle({})
+    destination = tmp_path / "destination.json"
+
+    doc = json.loads(bundle)
+    assert doc["plain"]["settings"]["device_id"] is None
+    assert doc["plain"]["settings"]["device_signing_key"] is None
+    restored = Vault.import_bundle(bundle, destination, None, tmp_path / "archive")
+
+    assert restored.settings.device_id != source.settings.device_id
+    assert restored.settings.device_signing_key != source.settings.device_signing_key
+    assert restored.settings.primary_device_id == restored.settings.device_id
+    assert restored.settings.trusted_mirrors == source.settings.trusted_mirrors
 
 
 def b64_of(data: bytes) -> bytes:

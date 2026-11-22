@@ -8,7 +8,7 @@ from typing import Callable
 
 from ..core.identity import Identity
 from ..core.vault import Peer
-from .connection import PeerConnection
+from .connection import PeerConnection, TrustedMirrorLookup
 
 log = logging.getLogger(__name__)
 
@@ -30,12 +30,20 @@ class Listener:
         on_message: OnMessage | None = None,
         on_state: OnState | None = None,
         on_closed: OnClosed | None = None,
+        device_id: str | None = None,
+        device_signing_key: bytes | None = None,
+        device_listen_port: int | None = None,
+        trusted_mirror_lookup: TrustedMirrorLookup | None = None,
     ) -> None:
         self._identity = identity
         self._peer_lookup = peer_lookup
         self._on_message = on_message
         self._on_state = on_state
         self._on_closed = on_closed
+        self._device_id = device_id
+        self._device_signing_key = device_signing_key
+        self._device_listen_port = device_listen_port
+        self._trusted_mirror_lookup = trusted_mirror_lookup
         self._server: asyncio.Server | None = None
         self._conns: dict[int, PeerConnection] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -49,6 +57,14 @@ class Listener:
             if conn.peer is not None and conn.peer.fingerprint_display == peer_fp_display:
                 return conn
         return None
+
+    async def disconnect(self, peer_fp_display: str) -> None:
+        for conn in list(self._conns.values()):
+            if (
+                conn.peer is not None
+                and conn.peer.fingerprint_display == peer_fp_display
+            ):
+                await conn.close("user disconnected")
 
     async def start(self, host: str, port: int) -> None:
         self._server = await asyncio.start_server(self._on_accept, host, port)
@@ -82,6 +98,10 @@ class Listener:
             identity=self._identity,
             role="listener",
             peer_lookup=self._peer_lookup,
+            device_id=self._device_id,
+            device_signing_key=self._device_signing_key,
+            device_listen_port=self._device_listen_port,
+            trusted_mirror_lookup=self._trusted_mirror_lookup,
         )
         conn._on_message = self._make_msg_cb(conn)
         conn._on_state = self._make_state_cb(conn)

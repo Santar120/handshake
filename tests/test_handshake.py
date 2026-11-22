@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.crypto import generate_ephemeral_x25519
+from app.core.crypto import b64_decode, generate_ephemeral_x25519
 from app.core.identity import new_identity
-from app.core.vault import Peer
+from app.core.vault import Peer, Settings
 from app.protocol.handshake import (
     REJ_BAD_SIGNATURE,
     REJ_PSK_MISMATCH,
@@ -16,6 +16,7 @@ from app.protocol.handshake import (
     build_hello_ack,
     derive_session,
     verify_hello,
+    verify_device_hello,
 )
 
 
@@ -71,6 +72,40 @@ def test_verify_hello_psk_flag_mismatch():
     with pytest.raises(HandshakeFailed) as exc:
         verify_hello(hello, _peer_of(alice).to_identity(), None)  # peer has none
     assert exc.value.reason == REJ_PSK_MISMATCH
+
+
+def test_device_hello_signature_binds_device_id_and_key():
+    identity = new_identity("Mirror")
+    device = Settings()
+    hello = build_hello(
+        identity,
+        generate_ephemeral_x25519(),
+        None,
+        device.device_id,
+        bytes.fromhex(device.device_signing_key),
+    )
+
+    verify_device_hello(
+        hello,
+        device.device_id,
+        b64_decode(device.device_public_key),
+    )
+
+    hello.device_id = "0" * 32
+    with pytest.raises(HandshakeFailed):
+        verify_device_hello(
+            hello,
+            device.device_id,
+            b64_decode(device.device_public_key),
+        )
+    hello.device_id = device.device_id
+    hello.device_sig = b"\x00" * 64
+    with pytest.raises(HandshakeFailed):
+        verify_device_hello(
+            hello,
+            device.device_id,
+            b64_decode(device.device_public_key),
+        )
 
 
 def test_derive_session_symmetric():

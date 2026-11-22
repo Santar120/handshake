@@ -12,7 +12,7 @@ import asyncio
 import socket
 
 from app.core.identity import new_identity
-from app.core.vault import Peer
+from app.core.vault import Peer, Settings, TrustedMirror
 from app.net.dialer import Dialer
 from app.net.listener import Listener
 from app.protocol.messages import TYPE_TEXT, Envelope
@@ -47,10 +47,16 @@ async def _wait(cond, timeout: float = 10.0) -> None:
         await asyncio.sleep(0.01)
 
 
-async def _run_scenario(psk: str | None) -> tuple[list[str], list[str]]:
+async def _run_scenario(
+    psk: str | None,
+    same_identity: bool = False,
+    trust_same_identity: bool = True,
+) -> tuple[list[str], list[str]]:
     """Run one full loopback exchange. Returns (alice_rx, bob_rx) texts."""
     alice = new_identity("Alice")
-    bob = new_identity("Bob")
+    bob = alice if same_identity else new_identity("Bob")
+    alice_device = Settings()
+    bob_device = Settings()
     port = _free_port()
 
     # Each side's view of the other (as a configured peer).
@@ -80,6 +86,22 @@ async def _run_scenario(psk: str | None) -> tuple[list[str], list[str]]:
         peer_lookup=lambda x, e: bob_view_of_alice,
         on_message=_collect(bob_rx),
         on_state=_state_cb(bob_connected),
+        device_id=bob_device.device_id,
+        device_signing_key=bytes.fromhex(bob_device.device_signing_key),
+        trusted_mirror_lookup=lambda device_id: (
+            TrustedMirror(
+                alice_device.device_id,
+                "Alice mirror",
+                alice.fingerprint_display,
+                alice_device.device_public_key,
+            )
+            if (
+                same_identity
+                and trust_same_identity
+                and device_id == alice_device.device_id
+            )
+            else None
+        ),
     )
     await bob_listener.start("127.0.0.1", port)
 
@@ -88,10 +110,31 @@ async def _run_scenario(psk: str | None) -> tuple[list[str], list[str]]:
         alice,
         on_message=_collect(alice_rx),
         on_state=_state_cb(alice_connected),
+        device_id=alice_device.device_id,
+        device_signing_key=bytes.fromhex(alice_device.device_signing_key),
+        trusted_mirror_lookup=lambda device_id: (
+            TrustedMirror(
+                bob_device.device_id,
+                "Bob mirror",
+                bob.fingerprint_display,
+                bob_device.device_public_key,
+            )
+            if (
+                same_identity
+                and trust_same_identity
+                and device_id == bob_device.device_id
+            )
+            else None
+        ),
     )
 
     try:
         conn = await alice_dialer.connect(alice_view_of_bob)
+
+        if same_identity and not trust_same_identity:
+            await _wait(lambda: conn.close_reason is not None)
+            assert conn.state == ConnState.DISCONNECTED
+            return alice_rx, bob_rx
 
         # Wait for both sides to finish the handshake.
         await _wait(lambda: alice_connected.is_set() and bob_connected.is_set())
@@ -127,3 +170,21 @@ def test_loopback_with_psk():
     alice_rx, bob_rx = asyncio.run(_run_scenario(psk="shared-secret"))
     assert bob_rx == ["hello bob"]
     assert alice_rx == ["hi alice"]
+
+
+def test_loopback_with_same_identity():
+    alice_rx, bob_rx = asyncio.run(_run_scenario(psk=None, same_identity=True))
+    assert bob_rx == ["hello bob"]
+    assert alice_rx == ["hi alice"]
+
+
+def test_loopback_rejects_untrusted_same_identity():
+    alice_rx, bob_rx = asyncio.run(
+        _run_scenario(
+            psk=None,
+            same_identity=True,
+            trust_same_identity=False,
+        )
+    )
+    assert alice_rx == []
+    assert bob_rx == []

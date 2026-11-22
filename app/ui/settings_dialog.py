@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -18,6 +20,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -26,7 +30,12 @@ from PySide6.QtWidgets import (
 
 from ..core.addresses import detect_lan_ip, detect_public_ip
 from ..core.appcore import AppCore
-from ..core.vault import Settings, VaultError
+from ..core.vault import (
+    Settings,
+    TrustedMirror,
+    VaultError,
+    generate_mirror_key,
+)
 
 
 class SettingsDialog(QDialog):
@@ -39,11 +48,17 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(460, 420)
-        self._settings = settings
+        self.resize(520, 720)
+        self._settings = replace(
+            settings,
+            trusted_mirrors=list(settings.trusted_mirrors),
+            shared_settings=list(settings.shared_settings),
+        )
         self._core = core
         self._on_imported = on_imported
         self._imported = False
+        self._mirror_pairing_key = settings.mirror_pairing_key
+        self._trusted_mirrors = list(self._settings.trusted_mirrors)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -123,7 +138,7 @@ class SettingsDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        # -- export / import ------------------------------------------------
+        # -- backup export / import ---------------------------------------
         if self._core is not None:
             transfer = QFrame()
             transfer.setObjectName("card")
@@ -131,7 +146,7 @@ class SettingsDialog(QDialog):
             grid.setContentsMargins(12, 12, 12, 12)
             grid.setSpacing(8)
 
-            transfer_title = QLabel("Move to another computer")
+            transfer_title = QLabel("Backup or restore")
             transfer_title.setObjectName("h2")
             grid.addWidget(transfer_title, 0, 0, 1, 2)
 
@@ -150,25 +165,48 @@ class SettingsDialog(QDialog):
             )
             import_btn.clicked.connect(self._import_bundle)
             grid.addWidget(import_btn, 1, 1)
-
-            mirror_btn = QPushButton("Add a second device…")
-            mirror_btn.setToolTip(
-                "Send your identity and history over the encrypted channel to "
-                "a connected device so it becomes a mirror of this one."
-            )
-            mirror_btn.clicked.connect(self._mirror_device)
-            grid.addWidget(mirror_btn, 2, 0, 1, 2)
-
-            transfer_note = QLabel(
-                "Importing replaces your current identity, peers and history. "
-                "Adding a second device sends everything to a connected device "
-                "over the encrypted channel."
-            )
-            transfer_note.setObjectName("muted")
-            transfer_note.setWordWrap(True)
-            grid.addWidget(transfer_note, 3, 0, 1, 2)
-
             layout.addWidget(transfer)
+
+        # -- Mirror management subpage -----------------------------------
+        mirror_frame = QFrame()
+        mirror_frame.setObjectName("card")
+        mirror_layout = QVBoxLayout(mirror_frame)
+        mirror_layout.setSpacing(10)
+
+        self._mirror_summary = QLabel()
+        self._mirror_summary.setObjectName("muted")
+        self._mirror_summary.setWordWrap(True)
+        mirror_layout.addWidget(self._mirror_summary)
+        self.share_archive_check = QCheckBox(
+            "Share the archive preference with trusted mirrors"
+        )
+        self.share_archive_check.setChecked(
+            "archive_enabled" in settings.shared_settings
+        )
+        self.share_archive_check.setToolTip(
+            "When enabled, the primary device's archive on/off preference "
+            "is applied to trusted mirrors. Existing history is not changed."
+        )
+        is_primary_device = settings.device_id == settings.primary_device_id
+        self.share_archive_check.setEnabled(is_primary_device)
+        if not is_primary_device:
+            self.share_archive_check.setToolTip(
+                "Only the primary mirror device can choose shared settings."
+            )
+        if (
+            not is_primary_device
+            and "archive_enabled" in settings.shared_settings
+        ):
+            self.archive_check.setEnabled(False)
+            self.archive_check.setToolTip(
+                "This preference is shared and controlled by the primary device."
+            )
+        mirror_layout.addWidget(self.share_archive_check)
+        mirror_settings_btn = QPushButton("Mirror devices…")
+        mirror_settings_btn.clicked.connect(self._open_mirror_settings)
+        mirror_layout.addWidget(mirror_settings_btn)
+        self._update_mirror_summary()
+        layout.addWidget(mirror_frame)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -187,7 +225,34 @@ class SettingsDialog(QDialog):
         self._settings.public_ip = self.public_ip_edit.text().strip()
         self._settings.lan_ip = self.lan_ip_edit.text().strip()
         self._settings.custom_url = self.custom_url_edit.text().strip()
+        self._settings.mirror_pairing_key = self._mirror_pairing_key
+        self._settings.trusted_mirrors = list(self._trusted_mirrors)
+        self._settings.shared_settings = (
+            ["archive_enabled"]
+            if self.share_archive_check.isChecked()
+            else []
+        )
         self.accept()
+
+    def _open_mirror_settings(self) -> None:
+        dialog = MirrorSettingsDialog(
+            self._mirror_pairing_key, self._trusted_mirrors, self
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._mirror_pairing_key = dialog.pairing_key
+            self._trusted_mirrors = dialog.trusted_mirrors
+            self._update_mirror_summary()
+
+    def _update_mirror_summary(self) -> None:
+        key_status = (
+            "A pairing key is ready."
+            if self._mirror_pairing_key
+            else "No pairing key is active."
+        )
+        count = len(self._trusted_mirrors)
+        self._mirror_summary.setText(
+            f"{count} trusted mirror device(s). {key_status}"
+        )
 
     def _detect_public(self) -> None:
         # Synchronous (a few seconds at most); keeps the code simple and safe.
@@ -253,7 +318,6 @@ class SettingsDialog(QDialog):
         )
         if not path:
             return
-        # Peek at the file to see whether it is PIN-protected.
         try:
             doc = json.loads(Path(path).read_text(encoding="utf-8"))
         except Exception as exc:
@@ -295,43 +359,135 @@ class SettingsDialog(QDialog):
             self._on_imported()
         self.accept()
 
-    def _mirror_device(self) -> None:
-        assert self._core is not None
-        # Only connected peers can receive a mirror (it travels over the
-        # encrypted channel).
-        connected = [
-            p for p in self._core.peers()
-            if self._core.is_connected(p.fingerprint_display)
-        ]
-        if not connected:
-            QMessageBox.information(
-                self,
-                "Add a second device",
-                "Connect to the new device first (it must have added you as a "
-                "peer), then try again.",
+class MirrorSettingsDialog(QDialog):
+    def __init__(
+        self,
+        pairing_key: str | None,
+        trusted_mirrors: list[TrustedMirror],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Mirror devices")
+        self.resize(500, 560)
+        self.pairing_key = pairing_key
+        self.trusted_mirrors = list(trusted_mirrors)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        title = QLabel("Mirror devices")
+        title.setObjectName("h1")
+        layout.addWidget(title)
+        description = QLabel(
+            "Generate a one-time pairing key for a new mirror. Trusted "
+            "mirrors will be listed here so you can revoke their trust."
+        )
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        self.mirror_list = QListWidget()
+        self.mirror_list.currentItemChanged.connect(
+            lambda current, _previous: self.revoke_mirror_btn.setEnabled(
+                current is not None
+                and current.data(Qt.ItemDataRole.UserRole) is not None
             )
-            return
-        names = "\n".join(f"  • {p.alias}  ({p.transport})" for p in connected)
-        box = QMessageBox(self)
-        box.setWindowTitle("Add a second device")
-        box.setText(
-            "Send your identity, peers, settings and chat history to one of "
-            "your connected devices? It will ask you to confirm before it "
-            "replaces its own identity."
         )
-        box.setInformativeText(f"Connected devices:\n{names}")
-        box.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        layout.addWidget(self.mirror_list)
+        self.revoke_mirror_btn = QPushButton("Revoke selected mirror")
+        self.revoke_mirror_btn.setEnabled(False)
+        self.revoke_mirror_btn.clicked.connect(self._revoke_selected_mirror)
+        layout.addWidget(self.revoke_mirror_btn)
+        self._render_mirrors()
+
+        pairing_title = QLabel("Pair a new mirror")
+        pairing_title.setObjectName("h2")
+        layout.addWidget(pairing_title)
+        self.generate_key_btn = QPushButton("Generate pairing key")
+        self.generate_key_btn.setObjectName("primary")
+        self.generate_key_btn.clicked.connect(self._generate_mirror_key)
+        layout.addWidget(self.generate_key_btn)
+        self.key_display = QLineEdit(self.pairing_key or "")
+        self.key_display.setReadOnly(True)
+        self.key_display.setPlaceholderText("No pairing key is active")
+        self.key_display.setObjectName("key_display")
+        layout.addWidget(self.key_display)
+
+        key_actions = QHBoxLayout()
+        self.copy_key_btn = QPushButton("Copy key")
+        self.copy_key_btn.clicked.connect(self._copy_key)
+        key_actions.addWidget(self.copy_key_btn)
+        revoke_key_btn = QPushButton("Revoke pairing key")
+        revoke_key_btn.clicked.connect(self._revoke_mirror_key)
+        key_actions.addWidget(revoke_key_btn)
+        layout.addLayout(key_actions)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
         )
-        if box.exec() != QMessageBox.StandardButton.Yes:
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _render_mirrors(self) -> None:
+        self.mirror_list.clear()
+        if not self.trusted_mirrors:
+            item = QListWidgetItem("No trusted mirrors yet")
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.mirror_list.addItem(item)
             return
-        # Default to the only connected device; with several, pick the first
-        # (the user can disconnect the others to disambiguate).
-        target = connected[0]
-        self._core.mirror_to(target.fingerprint_display)
+        for mirror in self.trusted_mirrors:
+            address = (
+                f"{mirror.host}:{mirror.port}"
+                if mirror.host and mirror.port
+                else "Address not available"
+            )
+            item = QListWidgetItem(
+                f"{mirror.label}\n{address}\nDevice ID: {mirror.device_id}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, mirror.device_id)
+            self.mirror_list.addItem(item)
+
+    def _revoke_selected_mirror(self) -> None:
+        item = self.mirror_list.currentItem()
+        if item is None:
+            return
+        device_id = item.data(Qt.ItemDataRole.UserRole)
+        if device_id is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Revoke mirror",
+            "This device will no longer be trusted for future mirror sync. "
+            "Data already copied to it cannot be erased.\n\nRevoke it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.trusted_mirrors = [
+            mirror
+            for mirror in self.trusted_mirrors
+            if mirror.device_id != device_id
+        ]
+        self._render_mirrors()
+
+    def _generate_mirror_key(self) -> None:
+        self.pairing_key = generate_mirror_key()
+        self.key_display.setText(self.pairing_key)
         QMessageBox.information(
             self,
-            "Mirror sent",
-            f"Your identity was sent to {target.alias}. Confirm the mirror on "
-            "that device to finish the setup.",
+            "Key generated",
+            "A new pairing key has been generated. Copy it and enter it on "
+            "the new device.",
         )
+
+    def _copy_key(self) -> None:
+        if self.key_display.text():
+            QApplication.clipboard().setText(self.key_display.text())
+            QMessageBox.information(self, "Copied", "Pairing key copied.")
+
+    def _revoke_mirror_key(self) -> None:
+        self.pairing_key = None
+        self.key_display.clear()

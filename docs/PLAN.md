@@ -39,45 +39,82 @@ It becomes a full mirror of the first — same identity, same chats.
 - [x] `Vault.import_bundle(replace=True)` validates/decrypts before
       touching the existing vault (wrong PIN never destroys data).
 
-### Phase 2b — First-run "mirror a primary" flow (NEXT)
+### Phase 2b — First-run "mirror a primary" flow (DONE)
 
 The current flow is backwards: the new device must create a throwaway
 identity, add the primary as a peer, and connect *before* it can be
 mirrored. Replace that with a first-run flow (decided with user,
 2026-11-21):
 
-- [ ] **Pairing key**: Settings on the primary can generate a long
-      mirror key (format `MIRROR-XXXX-XXXX-XXXX`). Mirroring requires
-      this key — it authorizes "this specific device may clone me."
-      (Builds on the existing PSK concept in the handshake.)
-- [ ] **New device, first-run screen** (before any identity exists):
+- [x] **Pairing key**: Settings on the primary generates a random
+      160-bit key, shown as eight four-character base32 groups after
+      `MIRROR-`. It is used as the handshake PSK and is never sent over
+      the connection. The user can copy or revoke it.
+- [x] **New device, first-run screen** (before any identity exists):
       "Look up a primary device to mirror" → enter the primary's
       address + the pairing key → the new device generates a
       temporary identity internally (invisible to the user) just to
       establish the encrypted channel, then dials OUT to the primary.
-      Dial-out works behind NAT, so this works on LAN *and* the
-      internet — no relay needed for the initial mirror.
-- [ ] **Primary side**: prompt "a new device wants to mirror you —
-      allow?" → yes → bundle is sent → new device is a full copy
-      (name, peers, history, PIN). The temporary identity is
-      discarded.
-- [ ] **Export stays as the secondary backup path**: full bundle
-      export/import remains for offline transfer; a device that
-      imported a bundle can still throw away that identity and start
-      fresh.
+      The primary must be reachable at that address (on the same LAN,
+      or through an available public route/port forward); a relay is
+      not implemented.
+- [x] **Primary side**: a key-authenticated request prompts the user
+      before the bundle is sent. On acceptance, the bundle transfers
+      over the encrypted channel; the receiving device gets the
+      primary's identity, peers and history, and retains its own
+      listening port. The temporary identity is discarded. The
+      pairing key is cleared after the send and is not included in the
+      transferred bundle.
+- [x] **Export stays as the secondary backup path**: full bundle
+      export/import remains available for offline transfer; users can
+      discard an imported identity and create a fresh one.
 
 ## Phase 3 — Continuous mirroring
 
-- [ ] After the initial mirror, keep both devices in sync: new
-      messages, new peers, settings changes.
-- [ ] Sync uses message ids for dedup (already in place) and
-      last-write-wins for editable data (aliases, settings).
-- [ ] Primary device is the source of truth when both are online.
+- [x] Give each installation a stable device ID distinct from the shared
+      chat identity. A mirror import keeps the receiving installation's
+      ID instead of copying the primary's.
+- [x] Store trusted mirror IDs in the vault. The initial approval adds
+      the new device on the primary and records the primary on the receiver.
+- [x] Add a mirror-management subpage in Settings for pairing-key
+      setup, listing trusted mirrors, and removing a mirror from the
+      local roster.
+- [x] Allow encrypted connections between two copies with the same
+      identity by assigning nonce directions using dialer/listener
+      roles when their fingerprints match.
+- [x] Authenticate same-identity mirror handshakes with distinct
+      per-install Ed25519 keys and the local trusted-mirror roster.
+- [x] Enforce the trusted roster for mirror handshakes and message-sync
+      events. Local revocation removes queued deliveries and disconnects
+      the device; revocation propagation is still pending.
+- [x] **Event-driven message sync**: queue a message event only when a
+      message is added, persist it in the encrypted per-device outbox,
+      retry on mirror activity/startup, and remove it after that mirror
+      acknowledges durable receipt. Sync sessions exchange pending
+      message events and acknowledgements without periodic polling.
+- [x] Sync primary-device peer additions/removals and explicitly selected
+      shared settings. The archive preference is currently selectable;
+      listen ports, addresses, and other device-local settings stay local.
+- [x] The primary device is the authority for shared editable state.
+      Complete snapshots carry a monotonically increasing revision, so
+      newer primary state supersedes stale snapshots; messages remain
+      append-only and deduplicated by message ID.
+- [ ] Add sync status and delivery progress to the mirror-management
+      subpage. Keep offline export/import under Backup or Restore.
+- [ ] **Revocation semantics**: stop future sync from a revoked device.
+      Revocation cannot erase data or copied identity keys already on
+      that device; fully invalidating a shared identity requires
+      rotating its keys and updating peers.
+- [ ] **Presence and auto-connect**: advertise availability on the LAN
+      only when enabled; auto-connect only to already-added peers when
+      the separate auto-connect option is enabled. Show connected
+      (green), recently seen but disconnected (red), and not recently
+      seen (gray). Keep manual connect/disconnect available.
 
 ## Phase 4 — Conflict rules
 
-- [ ] Document and enforce: append-only messages merge cleanly;
-      editable fields use last-write-wins; primary device wins ties.
+- [x] Document and enforce: append-only messages merge cleanly;
+      shared editable state is primary-authored and revision-ordered.
 
 ## Back burner (recorded, not scheduled)
 
@@ -93,12 +130,6 @@ mirrored. Replace that with a first-run flow (decided with user,
   dials OUT to the primary, which works behind NAT. The relay only
   earns its keep for *ongoing* two-way sync (Phase 3) when both
   devices are behind NAT.
-
-### Passive check / passive listen
-
-- Periodically check whether the other party is reachable, and
-  listen for them to appear, so connections re-establish
-  automatically without manual dialing.
 
 ### Per-chat settings
 

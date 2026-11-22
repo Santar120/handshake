@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from app.core.crypto import VaultError
 from app.core.identity import new_identity
-from app.core.vault import Peer, Settings, Vault
+from app.core.vault import Peer, Settings, TrustedMirror, Vault
 
 
 def _peer(alias: str = "Peer") -> Peer:
@@ -47,6 +48,47 @@ def test_open_pinless(tmp_path: Path):
     opened = Vault.open(path, None)
     assert opened.has_pin is False
     assert opened._key is None
+
+
+def test_open_migrates_vault_without_device_id(tmp_path: Path):
+    path = tmp_path / "vault.json"
+    Vault.create(path, new_identity("Alice"), None)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["plain"]["settings"].pop("device_id")
+    document["plain"]["settings"].pop("device_signing_key")
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    opened = Vault.open(path, None)
+
+    assert len(opened.settings.device_id) == 32
+    assert len(opened.settings.device_signing_key) == 64
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["plain"]["settings"]["device_id"] == opened.settings.device_id
+    assert (
+        persisted["plain"]["settings"]["device_signing_key"]
+        == opened.settings.device_signing_key
+    )
+
+
+def test_open_migrates_existing_mirror_primary_id(tmp_path: Path):
+    path = tmp_path / "vault.json"
+    vault = Vault.create(path, new_identity("Alice"), None)
+    primary_device_id = "a" * 32
+    vault.settings.trusted_mirrors = [
+        TrustedMirror(
+            device_id=primary_device_id,
+            label="Primary device",
+            fingerprint_display=vault.identity.fingerprint_display,
+        )
+    ]
+    vault.save()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["plain"]["settings"].pop("primary_device_id")
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    opened = Vault.open(path, None)
+
+    assert opened.settings.primary_device_id == primary_device_id
 
 
 def test_create_twice_fails(tmp_path: Path):
@@ -104,6 +146,25 @@ def test_update_settings(tmp_path: Path):
     assert vault.settings.archive_enabled is False
     with pytest.raises(ValueError):
         vault.update_settings(nope=1)
+
+
+def test_shared_settings_and_primary_device_persist(tmp_path: Path):
+    path = tmp_path / "vault.json"
+    vault = Vault.create(path, new_identity("Alice"), None)
+    primary_device_id = vault.settings.device_id
+
+    vault.update_settings(
+        shared_settings=["archive_enabled", "archive_enabled"],
+        archive_enabled=False,
+    )
+    reopened = Vault.open(path, None)
+
+    assert reopened.settings.primary_device_id == primary_device_id
+    assert reopened.settings.shared_settings == ["archive_enabled"]
+    assert reopened.settings.archive_enabled is False
+    assert reopened.settings.shared_state_version == 0
+    with pytest.raises(ValueError, match="invalid shared settings"):
+        reopened.update_settings(shared_settings=["listen_port"])
 
 
 def _core_with_vault(tmp_path: Path, monkeypatch, detected: str):

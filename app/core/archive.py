@@ -42,6 +42,22 @@ CREATE TABLE IF NOT EXISTS messages (
     data BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages(peer, ts);
+CREATE TABLE IF NOT EXISTS sync_events (
+    event_id TEXT PRIMARY KEY,
+    peer TEXT NOT NULL,
+    ts REAL NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_deliveries (
+    event_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY (event_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_deliveries_device
+    ON sync_deliveries(device_id, event_id);
+CREATE TABLE IF NOT EXISTS sync_seen (
+    event_id TEXT PRIMARY KEY
+);
 """
 
 
@@ -55,6 +71,10 @@ class Archive:
             self._dir / DB_FILENAME, check_same_thread=False
         )
         self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO sync_seen (event_id) "
+            "SELECT id FROM messages"
+        )
         self._conn.commit()
         self._migrate_legacy_json()
 
@@ -74,16 +94,118 @@ class Archive:
             out.append(doc)
         return out
 
-    def append(self, peer_fingerprint_display: str, envelope: dict) -> None:
-        """Store one envelope; a duplicate message id is ignored (dedup)."""
+    def append(self, peer_fingerprint_display: str, envelope: dict) -> bool:
+        """Store one envelope; return False when its ID was already stored."""
         msg_id = envelope.get("id") or new_message_id()
         ts = float(envelope.get("ts", 0.0))
         blob = self._encrypt(json.dumps(envelope, sort_keys=True).encode("utf-8"))
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO messages (id, peer, ts, data) "
                 "VALUES (?, ?, ?, ?)",
                 (msg_id, peer_fingerprint_display, ts, blob),
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sync_seen (event_id) VALUES (?)",
+                (msg_id,),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def mark_sync_seen(self, event_id: str) -> bool:
+        """Remember a message ID even when local history archiving is off."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO sync_seen (event_id) VALUES (?)",
+                (event_id,),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def queue_sync_event(
+        self,
+        peer_fingerprint_display: str,
+        envelope: dict,
+        device_ids: list[str],
+        exclude_device_id: str | None = None,
+    ) -> None:
+        """Persist an encrypted event and its per-device pending deliveries."""
+        event_id = envelope.get("id")
+        if not isinstance(event_id, str) or not event_id:
+            raise ValueError("sync event is missing its message ID")
+        recipients = {
+            device_id
+            for device_id in device_ids
+            if device_id and device_id != exclude_device_id
+        }
+        if not recipients:
+            return
+        ts = float(envelope.get("ts", 0.0))
+        blob = self._encrypt(json.dumps(envelope, sort_keys=True).encode("utf-8"))
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sync_events (event_id, peer, ts, data) "
+                "VALUES (?, ?, ?, ?)",
+                (event_id, peer_fingerprint_display, ts, blob),
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO sync_deliveries (event_id, device_id) "
+                "VALUES (?, ?)",
+                [(event_id, device_id) for device_id in recipients],
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sync_seen (event_id) VALUES (?)",
+                (event_id,),
+            )
+            self._conn.commit()
+
+    def pending_sync_events(self, device_id: str) -> list[dict]:
+        """Return queued event envelopes awaiting acknowledgement by a device."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT e.event_id, e.peer, e.data "
+                "FROM sync_events e JOIN sync_deliveries d "
+                "ON d.event_id = e.event_id "
+                "WHERE d.device_id = ? ORDER BY e.ts, e.rowid",
+                (device_id,),
+            ).fetchall()
+        events = []
+        for event_id, peer, blob in rows:
+            envelope = self._decrypt(blob)
+            if envelope is None:
+                raise RuntimeError(
+                    f"could not decrypt pending sync event {event_id}"
+                )
+            events.append(
+                {"event_id": event_id, "peer": peer, "envelope": envelope}
+            )
+        return events
+
+    def acknowledge_sync_event(self, device_id: str, event_id: str) -> None:
+        """Remove one delivery after the mirror has confirmed receipt."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM sync_deliveries WHERE event_id = ? AND device_id = ?",
+                (event_id, device_id),
+            )
+            self._conn.execute(
+                "DELETE FROM sync_events WHERE event_id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM sync_deliveries "
+                "WHERE sync_deliveries.event_id = sync_events.event_id)",
+                (event_id,),
+            )
+            self._conn.commit()
+
+    def revoke_sync_device(self, device_id: str) -> None:
+        """Drop queued deliveries for a mirror removed from the local roster."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM sync_deliveries WHERE device_id = ?", (device_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM sync_events WHERE NOT EXISTS "
+                "(SELECT 1 FROM sync_deliveries "
+                "WHERE sync_deliveries.event_id = sync_events.event_id)"
             )
             self._conn.commit()
 

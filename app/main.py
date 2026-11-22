@@ -35,11 +35,14 @@ def main() -> int:
 
     if not core.has_vault():
         # First run: create the identity and (optionally) a PIN.
-        onboarding = OnboardingDialog()
+        onboarding = OnboardingDialog(core)
         if onboarding.exec() != QDialog.Accepted:
             core.stop()
             return 1
-        core.onboard(onboarding.identity().alias, onboarding.pin())
+        if not onboarding.mirrored():
+            identity = onboarding.identity()
+            assert identity is not None
+            core.onboard(identity.alias, onboarding.pin())
     else:
         # Returning user: unlock the vault.
         lock = LockDialog(has_pin=core.has_pin)

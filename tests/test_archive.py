@@ -55,6 +55,36 @@ def test_dedup_by_message_id(tmp_path: Path):
     assert len(arch.load("PEER")) == 1
 
 
+def test_sync_outbox_persists_per_device_until_ack(tmp_path: Path):
+    key = b"\x00" * 32
+    arch = Archive(key, tmp_path)
+    env = {
+        "id": "message-1",
+        "type": "text",
+        "ts": 1.0,
+        "payload": {"text": "sync me"},
+    }
+
+    arch.queue_sync_event("PEER", env, ["device-a", "device-b"])
+    reopened = Archive(key, tmp_path)
+
+    assert reopened.pending_sync_events("device-a") == [
+        {"event_id": "message-1", "peer": "PEER", "envelope": env}
+    ]
+    reopened.acknowledge_sync_event("device-a", "message-1")
+    assert reopened.pending_sync_events("device-a") == []
+    assert reopened.pending_sync_events("device-b")
+
+    reopened.revoke_sync_device("device-b")
+    assert reopened.pending_sync_events("device-b") == []
+
+
+def test_sync_seen_deduplicates_without_archiving(tmp_path: Path):
+    arch = Archive(None, tmp_path)
+    assert arch.mark_sync_seen("message-1")
+    assert not arch.mark_sync_seen("message-1")
+
+
 def test_list_files_groups_by_peer(tmp_path: Path):
     arch = Archive(None, tmp_path)
     arch.append("PEER A", {"type": "text", "ts": 1.0, "payload": {"text": "a"}})
