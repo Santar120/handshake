@@ -53,6 +53,7 @@ class SettingsDialog(QDialog):
             settings,
             trusted_mirrors=list(settings.trusted_mirrors),
             shared_settings=list(settings.shared_settings),
+            chat_archive_enabled=dict(settings.chat_archive_enabled),
         )
         self._core = core
         self._on_imported = on_imported

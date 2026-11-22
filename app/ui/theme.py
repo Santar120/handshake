@@ -21,6 +21,7 @@ QLabel#h1 { font-size: 22px; font-weight: 600; }
 QLabel#h2 { font-size: 17px; font-weight: 600; }
 QLabel#muted { color: #8a8f98; }
 QLabel { background-color: transparent; }
+QCheckBox, QRadioButton, QGroupBox { background-color: transparent; }
 QWidget#identityField {
     background-color: transparent;
 }

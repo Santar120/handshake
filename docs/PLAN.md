@@ -25,6 +25,12 @@ Build incrementally: finish the top item, then move down.
 - [x] Fingerprint moved to a right-click → "Properties…" popup on a
       peer (also still in a message's Details).
 - [x] Sidebar: minimize/expand toggle (collapses to a thin strip).
+- [x] Make identity labels and Settings controls transparent, and align
+      hamburger/account icon sizing in both sidebar states.
+- [x] Add per-chat Settings… to the peer context menu with a device-local
+      archive override; disabling it preserves existing history.
+- [x] Show disabled voice/video call controls only while connected, clearly
+      indicating that calling is not available until media transport exists.
 
 ## Phase 2 — Add a second device (export/import over the encrypted channel)
 
@@ -121,6 +127,44 @@ mirrored. Replace that with a first-run flow (decided with user,
 - [x] Document and enforce: append-only messages merge cleanly;
       shared editable state is primary-authored and revision-ordered.
 
+## Phase 5 — Direct file transfers
+
+- [ ] Direct transfer is the default: send a file offer and require recipient
+      acceptance before transfer. No persistent shared archive by default.
+- [ ] Include one-time handling and recipient-local retention choices within
+      Direct mode.
+- [ ] Use the existing encrypted peer channel, bounded chunks, integrity
+      verification, acknowledgements, and resumability. Surface transfer
+      status and errors.
+
+## Phase 6 — Optional per-chat Partition storage
+
+- [ ] Partition is explicitly enabled per conversation; both sides consent
+      before making persistent storage available to one another.
+- [ ] Store files in separate per-chat partitions. Each person chooses which
+      files to offer and whether to retrieve the other side's files
+      selectively or automatically. This is not a mirrored/cloud copy.
+- [ ] Provide a transfer window for browsing, uploading, retrieving, and
+      saving files locally (including to Downloads). Show availability when
+      the other peer is offline.
+- [ ] Give each person an adjustable per-chat storage cap and independent
+      retention (forever or custom). Treat capacity and age-based retention
+      separately.
+- [ ] Before quota eviction, show affected older files and let the owner
+      increase the cap, pause/preserve files, or explicitly approve a
+      keep-newest/remove-oldest policy. Never silently delete.
+- [ ] Keep local deletion separate from a request to delete another person's
+      copy; each person controls their own partition and retention.
+
+## Phase 7 — Voice and video calls
+
+- [ ] Implement voice calls with explicit microphone permission, call
+      signaling, encrypted media transport, and connected/disconnected
+      lifecycle handling.
+- [ ] Add video after voice is stable, including camera permission and
+      encrypted media transport. Call controls remain hidden while
+      disconnected.
+
 ## Back burner (recorded, not scheduled)
 
 ### Opt-in friend-of-friend forwarding (optional expansion)
@@ -148,7 +192,8 @@ mirrored. Replace that with a first-run flow (decided with user,
   earns its keep for *ongoing* two-way sync (Phase 3) when both
   devices are behind NAT.
 
-### Per-chat settings
+### Future per-chat settings
 
-- Each conversation gets its own settings (e.g. notifications,
-  archive on/off, per-peer options) in the future.
+- Extend the existing right-click → Chat settings… dialog with transfer mode,
+  partition consent, quota, retention, notifications, and other per-peer
+  options as those features are implemented.

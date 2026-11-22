@@ -30,6 +30,8 @@ encrypted channel.
   history on disk.
 - Chat history is session-scoped and optionally written to a local
   **encrypted archive** so either side can pull it back after a restart.
+  Archiving can be disabled globally or for an individual conversation;
+  turning it off does not delete history already saved.
 - Optional LAN presence can advertise availability; a separate setting can
   auto-connect only to peers already added. Unknown peers still require
   confirmation before they are added.

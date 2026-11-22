@@ -761,7 +761,7 @@ class AppCore(QObject):
         # Archive our own message too (the sender never receives it back),
         # so the conversation restores with the correct sides on resume.
         if self.archive is not None and self.vault is not None:
-            if self.vault.settings.archive_enabled:
+            if self.should_archive_chat(fingerprint_display):
                 is_new = self.archive.append(fingerprint_display, env.__dict__)
             else:
                 is_new = self.archive.mark_sync_seen(env.id)
@@ -808,6 +808,31 @@ class AppCore(QObject):
         if self.archive is None:
             return []
         return self.archive.load(fingerprint_display)
+
+    def should_archive_chat(self, fingerprint_display: str) -> bool:
+        if self.vault is None:
+            return False
+        settings = self.vault.settings
+        return settings.archive_enabled and settings.chat_archive_enabled.get(
+            fingerprint_display, True
+        )
+
+    def set_chat_archive_enabled(
+        self, fingerprint_display: str, enabled: bool
+    ) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("chat archive setting must be a boolean")
+        if self.vault is None:
+            raise RuntimeError("no identity is loaded")
+        if not any(
+            peer.fingerprint_display == fingerprint_display
+            for peer in self.vault.peers
+        ):
+            raise ValueError("unknown peer")
+        settings = self.vault.settings
+        chat_settings = dict(settings.chat_archive_enabled)
+        chat_settings[fingerprint_display] = enabled
+        self.vault.update_settings(chat_archive_enabled=chat_settings)
 
     def mirror_sync_status(self) -> dict[str, tuple[bool, int]]:
         """Return connection state and unacknowledged event count per mirror."""
@@ -1334,7 +1359,7 @@ class AppCore(QObject):
     def _on_message(self, fp: str, env: Envelope) -> None:
         if env.type == TYPE_TEXT:
             if self.archive is not None and self.vault is not None:
-                if self.vault.settings.archive_enabled:
+                if self.should_archive_chat(fp):
                     is_new = self.archive.append(fp, env.__dict__)
                 else:
                     is_new = self.archive.mark_sync_seen(env.id)

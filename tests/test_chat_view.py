@@ -84,3 +84,57 @@ def test_bubble_has_context_menu(qapp, tmp_path: Path):
         bubbles[0].contextMenuPolicy()
         == Qt.ContextMenuPolicy.CustomContextMenu
     )
+
+
+def test_call_controls_only_show_when_connected_and_are_not_fake_enabled(
+    qapp, tmp_path: Path, monkeypatch
+):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: False)
+    cv._refresh_status()
+    assert not cv._voice_call_btn.isVisible()
+    assert not cv._video_call_btn.isVisible()
+
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    cv._refresh_status()
+    assert cv._voice_call_btn.isVisible()
+    assert cv._video_call_btn.isVisible()
+    assert not cv._voice_call_btn.isEnabled()
+    assert not cv._video_call_btn.isEnabled()
+
+
+def test_local_archive_preference_can_be_disabled_from_chat_settings(
+    qapp, tmp_path: Path, monkeypatch
+):
+    from app.core.vault import Peer
+    from app.ui.chat_settings_dialog import ChatSettingsDialog
+    from app.ui.main_window import MainWindow
+
+    core = _core(tmp_path)
+    peer_identity = new_identity("Bob")
+    peer = Peer(
+        alias=peer_identity.alias,
+        x25519_pub=peer_identity.x25519_pub,
+        ed25519_pub=peer_identity.ed25519_pub,
+        host="127.0.0.1",
+        port=41338,
+    )
+    core.vault.add_peer(peer)
+    window = MainWindow(core)
+
+    def disable_archive(dialog):
+        dialog.archive_check.setChecked(False)
+        return ChatSettingsDialog.Accepted
+
+    monkeypatch.setattr(ChatSettingsDialog, "exec", disable_archive)
+    try:
+        assert core.should_archive_chat(peer.fingerprint_display)
+        window._open_peer_settings(peer)
+        assert not core.should_archive_chat(peer.fingerprint_display)
+        assert (
+            core.settings().chat_archive_enabled[peer.fingerprint_display]
+            is False
+        )
+    finally:
+        window.close()

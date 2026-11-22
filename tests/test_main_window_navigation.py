@@ -28,6 +28,11 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
         assert window._identity_button.text() == "My Identity"
         assert not window._sidebar_toggle.icon().isNull()
         assert (
+            window._identity_button.iconSize()
+            == window._sidebar_toggle.iconSize()
+        )
+        assert window._identity_button.height() == window._sidebar_toggle.height()
+        assert (
             window._sidebar_nav_layout.direction()
             == QBoxLayout.Direction.LeftToRight
         )
@@ -46,6 +51,13 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
         assert window._sidebar_nav_layout.stretch(1) == 0
         assert window._sidebar_nav_layout.spacing() == 10
         assert window._identity_button.text() == ""
+        assert (
+            window._identity_button.size() == window._sidebar_toggle.size()
+        )
+        assert (
+            window._identity_button.iconSize()
+            == window._sidebar_toggle.iconSize()
+        )
         assert not window._identity_button.icon().isNull()
         assert window._identity_button.toolTip() == "My Identity"
         assert window._sidebar_toggle.accessibleName() == "Expand sidebar"
@@ -53,6 +65,7 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
         window._toggle_sidebar()
         assert not window._sidebar_collapsed
         assert window._identity_button.text() == "My Identity"
+        assert window._identity_button.height() == window._sidebar_toggle.height()
         assert (
             window._sidebar_nav_layout.direction()
             == QBoxLayout.Direction.LeftToRight

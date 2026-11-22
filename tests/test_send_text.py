@@ -90,3 +90,14 @@ def test_send_text_archives_own_message(qapp, tmp_path: Path):
     assert len(history) == 1
     assert history[0]["sender"] == core.identity.fingerprint_display
     assert history[0]["payload"]["text"] == "hello"
+
+
+def test_send_text_respects_per_chat_archive_setting(qapp, tmp_path: Path):
+    peer_fp = "AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH"
+    core = _core_with_conn(qapp, tmp_path, _FakeConn())
+    core.vault.update_settings(chat_archive_enabled={peer_fp: False})
+
+    env = core.send_text(peer_fp, "not archived")
+
+    assert env is not None
+    assert core.load_history(peer_fp) == []

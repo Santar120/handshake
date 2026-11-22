@@ -33,6 +33,7 @@ from .crypto import (
     b64_decode,
     b64_encode,
     derive_vault_key,
+    fingerprint_parse,
 )
 from .identity import Identity, PeerIdentity
 
@@ -205,6 +206,7 @@ class Settings:
     revoked_mirror_ids: list[str] = field(default_factory=list)
     presence_enabled: bool = False
     auto_connect_enabled: bool = False
+    chat_archive_enabled: dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.primary_device_id:
@@ -241,6 +243,7 @@ class Settings:
             "revoked_mirror_ids": list(self.revoked_mirror_ids),
             "presence_enabled": self.presence_enabled,
             "auto_connect_enabled": self.auto_connect_enabled,
+            "chat_archive_enabled": dict(self.chat_archive_enabled),
         }
 
     @classmethod
@@ -299,6 +302,16 @@ class Settings:
             raise ValueError("invalid presence setting")
         if type(auto_connect_enabled) is not bool:
             raise ValueError("invalid auto-connect setting")
+        chat_archive_enabled = d.get("chat_archive_enabled", {})
+        if not isinstance(chat_archive_enabled, dict):
+            raise ValueError("invalid per-chat archive settings")
+        for fingerprint, enabled in chat_archive_enabled.items():
+            if not isinstance(fingerprint, str) or type(enabled) is not bool:
+                raise ValueError("invalid per-chat archive setting")
+            try:
+                fingerprint_parse(fingerprint)
+            except ValueError as exc:
+                raise ValueError("invalid per-chat archive fingerprint") from exc
         device_id = d.get("device_id") or new_device_id()
         trusted_mirrors = [
             TrustedMirror.from_dict(mirror) for mirror in mirrors
@@ -329,6 +342,7 @@ class Settings:
             revoked_mirror_ids=list(dict.fromkeys(revoked_mirror_ids)),
             presence_enabled=presence_enabled,
             auto_connect_enabled=auto_connect_enabled,
+            chat_archive_enabled=dict(chat_archive_enabled),
         )
 
 
@@ -697,10 +711,31 @@ class Vault:
                 and type(v) is not bool
             ):
                 raise ValueError(f"invalid {k}")
+            if k == "chat_archive_enabled":
+                if not isinstance(v, dict):
+                    raise ValueError("invalid per-chat archive settings")
+                for fingerprint, enabled in v.items():
+                    if (
+                        not isinstance(fingerprint, str)
+                        or type(enabled) is not bool
+                    ):
+                        raise ValueError("invalid per-chat archive setting")
+                    try:
+                        fingerprint_parse(fingerprint)
+                    except ValueError as exc:
+                        raise ValueError(
+                            "invalid per-chat archive fingerprint"
+                        ) from exc
             setattr(
                 self.settings,
                 k,
-                list(dict.fromkeys(v)) if k == "shared_settings" else v,
+                (
+                    list(dict.fromkeys(v))
+                    if k == "shared_settings"
+                    else dict(v)
+                    if k == "chat_archive_enabled"
+                    else v
+                ),
             )
         self.save()
 

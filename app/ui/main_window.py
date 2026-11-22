@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -41,6 +41,7 @@ from ..core.vault import Peer
 from ..protocol.messages import TYPE_TEXT, Envelope
 from ..protocol.states import ConnState
 from .add_peer_dialog import AddPeerDialog
+from .chat_settings_dialog import ChatSettingsDialog
 from .identity_card_widget import IdentityCardWidget
 from .rotate_dialog import RotateKeysDialog, RotateResultDialog
 from .screen_lock import ScreenLockWatcher
@@ -104,11 +105,25 @@ class ChatView(QWidget):
         self._disconnect_btn = QPushButton("Disconnect")
         self._disconnect_btn.setObjectName("danger")
         self._disconnect_btn.clicked.connect(self._on_disconnect)
+        self._voice_call_btn = QPushButton("Voice call")
+        self._voice_call_btn.setEnabled(False)
+        self._voice_call_btn.setToolTip(
+            "Voice calling is not available yet."
+        )
+        self._voice_call_btn.hide()
+        self._video_call_btn = QPushButton("Video call")
+        self._video_call_btn.setEnabled(False)
+        self._video_call_btn.setToolTip(
+            "Video calling is not available yet."
+        )
+        self._video_call_btn.hide()
         hlayout.addWidget(self._title)
         hlayout.addStretch(1)
         hlayout.addWidget(self._status_pill)
         hlayout.addWidget(self._connect_btn)
         hlayout.addWidget(self._disconnect_btn)
+        hlayout.addWidget(self._voice_call_btn)
+        hlayout.addWidget(self._video_call_btn)
         root.addWidget(header)
 
         # -- messages -------------------------------------------------------
@@ -183,8 +198,12 @@ class ChatView(QWidget):
 
     def _refresh_status(self) -> None:
         if self._peer_fp is None:
+            self._voice_call_btn.hide()
+            self._video_call_btn.hide()
             return
         connected = self._core.is_connected(self._peer_fp)
+        self._voice_call_btn.setVisible(connected)
+        self._video_call_btn.setVisible(connected)
         if connected:
             self._status_pill.setText("connected")
             self._status_pill.setObjectName("pill_ok")
@@ -361,6 +380,7 @@ class MainWindow(QMainWindow):
         self._sidebar_toggle.setObjectName("navToggle")
         self._sidebar_toggle.setIcon(_navigation_icon("menu"))
         self._sidebar_toggle.setFixedSize(30, 30)
+        self._sidebar_toggle.setIconSize(QSize(18, 18))
         self._sidebar_toggle.setToolTip("Minimize sidebar")
         self._sidebar_toggle.setAccessibleName("Minimize sidebar")
         self._sidebar_toggle.clicked.connect(self._toggle_sidebar)
@@ -368,6 +388,8 @@ class MainWindow(QMainWindow):
         self._identity_button = QPushButton("My Identity")
         self._identity_button.setObjectName("navIdentity")
         self._identity_button.setIcon(_navigation_icon("account"))
+        self._identity_button.setIconSize(QSize(18, 18))
+        self._identity_button.setFixedHeight(30)
         self._identity_button.setToolTip("Open your Identity Card")
         self._identity_button.setAccessibleName("My Identity")
         self._identity_button.clicked.connect(self._show_identity_page)
@@ -595,7 +617,7 @@ class MainWindow(QMainWindow):
             self._sidebar_nav_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
             self._sidebar_content.hide()
             self._identity_button.setText("")
-            self._identity_button.setFixedWidth(30)
+            self._identity_button.setFixedSize(30, 30)
             self._identity_button.setToolTip("My Identity")
             self._sidebar_toggle.setToolTip("Expand sidebar")
             self._sidebar_toggle.setAccessibleName("Expand sidebar")
@@ -612,6 +634,7 @@ class MainWindow(QMainWindow):
             self._identity_button.setText("My Identity")
             self._identity_button.setMinimumWidth(0)
             self._identity_button.setMaximumWidth(16777215)
+            self._identity_button.setFixedHeight(30)
             self._sidebar_toggle.setToolTip("Minimize sidebar")
             self._sidebar_toggle.setAccessibleName("Minimize sidebar")
 
@@ -633,7 +656,7 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentWidget(self._chat_view)
 
     def _peer_context_menu(self, pos) -> None:
-        """Right-click a peer: show properties or remove it."""
+        """Right-click a peer to open conversation settings or properties."""
         item = self._peer_list.itemAt(pos)
         if item is None:
             return
@@ -642,16 +665,38 @@ class MainWindow(QMainWindow):
         if peer is None:
             return
         menu = QMenu(self)
+        settings_action = menu.addAction("Chat settings…")
+        menu.addSeparator()
         props_action = menu.addAction("Properties…")
         remove_action = None
         if self._is_primary_device():
             menu.addSeparator()
             remove_action = menu.addAction("Remove peer")
         chosen = menu.exec(self._peer_list.mapToGlobal(pos))
-        if chosen is props_action:
+        if chosen is settings_action:
+            self._open_peer_settings(peer)
+        elif chosen is props_action:
             self._show_peer_properties(peer)
         elif remove_action is not None and chosen is remove_action:
             self._remove_peer(peer)
+
+    def _open_peer_settings(self, peer: Peer) -> None:
+        """Edit local settings for one conversation."""
+        settings = self._core.settings()
+        dialog = ChatSettingsDialog(
+            peer.alias,
+            settings.chat_archive_enabled.get(peer.fingerprint_display, True),
+            settings.archive_enabled,
+            self,
+        )
+        if dialog.exec() == ChatSettingsDialog.DialogCode.Accepted:
+            try:
+                self._core.set_chat_archive_enabled(
+                    peer.fingerprint_display,
+                    dialog.archive_check.isChecked(),
+                )
+            except Exception as exc:
+                QMessageBox.critical(self, "Chat settings", str(exc))
 
     def _is_primary_device(self) -> bool:
         vault = self._core.vault

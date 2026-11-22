@@ -165,6 +165,22 @@ def test_presence_settings_default_off_and_persist(tmp_path: Path):
         Settings.from_dict({"auto_connect_enabled": "yes"})
 
 
+def test_per_chat_archive_setting_round_trips_and_validates(tmp_path: Path):
+    peer = _peer()
+    settings = Settings(chat_archive_enabled={peer.fingerprint_display: False})
+    reopened = Settings.from_dict(settings.to_dict())
+
+    assert reopened.chat_archive_enabled == {peer.fingerprint_display: False}
+    with pytest.raises(ValueError, match="per-chat archive setting"):
+        Settings.from_dict(
+            {"chat_archive_enabled": {peer.fingerprint_display: 0}}
+        )
+    with pytest.raises(ValueError, match="per-chat archive fingerprint"):
+        Settings.from_dict(
+            {"chat_archive_enabled": {"not-a-fingerprint": True}}
+        )
+
+
 def test_shared_settings_and_primary_device_persist(tmp_path: Path):
     path = tmp_path / "vault.json"
     vault = Vault.create(path, new_identity("Alice"), None)
