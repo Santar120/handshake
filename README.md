@@ -35,6 +35,9 @@ encrypted channel.
 - Optional LAN presence can advertise availability; a separate setting can
   auto-connect only to peers already added. Unknown peers still require
   confirmation before they are added.
+- Direct file transfers use the encrypted peer connection and require the
+  recipient to accept and choose where to save the file. They are not added
+  to the chat archive.
 
 ## Status
 
