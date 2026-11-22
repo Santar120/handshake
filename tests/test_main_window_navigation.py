@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from PySide6.QtWidgets import QBoxLayout
+
 from app.core.appcore import AppCore
 from app.core.identity import new_identity
 from app.core.vault import Vault
@@ -25,6 +27,10 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
         )
         assert window._identity_button.text() == "My Identity"
         assert not window._sidebar_toggle.icon().isNull()
+        assert (
+            window._sidebar_nav_layout.direction()
+            == QBoxLayout.Direction.LeftToRight
+        )
 
         window._stack.setCurrentWidget(window._chat_view)
         window._identity_button.click()
@@ -32,7 +38,11 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
 
         window._toggle_sidebar()
         assert window._sidebar_collapsed
-        assert window._sidebar.width() == 80
+        assert window._sidebar.width() == 48
+        assert (
+            window._sidebar_nav_layout.direction()
+            == QBoxLayout.Direction.TopToBottom
+        )
         assert window._identity_button.text() == ""
         assert not window._identity_button.icon().isNull()
         assert window._identity_button.toolTip() == "My Identity"
@@ -41,5 +51,9 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
         window._toggle_sidebar()
         assert not window._sidebar_collapsed
         assert window._identity_button.text() == "My Identity"
+        assert (
+            window._sidebar_nav_layout.direction()
+            == QBoxLayout.Direction.LeftToRight
+        )
     finally:
         window.close()

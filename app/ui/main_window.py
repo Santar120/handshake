@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -353,9 +354,9 @@ class MainWindow(QMainWindow):
         sl.setSpacing(8)
 
         nav_row = QWidget()
-        nav_layout = QHBoxLayout(nav_row)
-        nav_layout.setContentsMargins(0, 0, 0, 0)
-        nav_layout.setSpacing(6)
+        self._sidebar_nav_layout = QHBoxLayout(nav_row)
+        self._sidebar_nav_layout.setContentsMargins(0, 0, 0, 0)
+        self._sidebar_nav_layout.setSpacing(6)
         self._sidebar_toggle = QPushButton()
         self._sidebar_toggle.setObjectName("navToggle")
         self._sidebar_toggle.setIcon(_navigation_icon("menu"))
@@ -363,14 +364,14 @@ class MainWindow(QMainWindow):
         self._sidebar_toggle.setToolTip("Minimize sidebar")
         self._sidebar_toggle.setAccessibleName("Minimize sidebar")
         self._sidebar_toggle.clicked.connect(self._toggle_sidebar)
-        nav_layout.addWidget(self._sidebar_toggle)
+        self._sidebar_nav_layout.addWidget(self._sidebar_toggle)
         self._identity_button = QPushButton("My Identity")
         self._identity_button.setObjectName("navIdentity")
         self._identity_button.setIcon(_navigation_icon("account"))
         self._identity_button.setToolTip("Open your Identity Card")
         self._identity_button.setAccessibleName("My Identity")
         self._identity_button.clicked.connect(self._show_identity_page)
-        nav_layout.addWidget(self._identity_button, 1)
+        self._sidebar_nav_layout.addWidget(self._identity_button, 1)
         sl.addWidget(nav_row)
 
         # All sidebar content lives in a container so it can be hidden when
@@ -584,8 +585,11 @@ class MainWindow(QMainWindow):
         """Minimize the sidebar to a thin strip, or expand it back."""
         self._sidebar_collapsed = not self._sidebar_collapsed
         if self._sidebar_collapsed:
-            self._sidebar.setFixedWidth(80)
+            self._sidebar.setFixedWidth(48)
             self._sidebar.layout().setContentsMargins(6, 10, 6, 10)
+            self._sidebar_nav_layout.setDirection(
+                QBoxLayout.Direction.TopToBottom
+            )
             self._sidebar_content.hide()
             self._identity_button.setText("")
             self._identity_button.setFixedWidth(30)
@@ -595,6 +599,9 @@ class MainWindow(QMainWindow):
         else:
             self._sidebar.setFixedWidth(280)
             self._sidebar.layout().setContentsMargins(10, 10, 10, 10)
+            self._sidebar_nav_layout.setDirection(
+                QBoxLayout.Direction.LeftToRight
+            )
             self._sidebar_content.show()
             self._identity_button.setText("My Identity")
             self._identity_button.setMinimumWidth(0)

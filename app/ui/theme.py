@@ -41,7 +41,7 @@ QPushButton#navToggle {
     max-height: 30px;
 }
 QPushButton#navIdentity {
-    padding: 5px 8px;
+    padding: 4px;
     min-height: 30px;
     text-align: left;
 }
