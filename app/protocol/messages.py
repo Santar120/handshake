@@ -28,6 +28,12 @@ CTL_SYNC_EVENT = "sync_event"
 CTL_SYNC_ACK = "sync_ack"
 CTL_SYNC_REQUEST = "sync_request"
 CTL_SYNC_DONE = "sync_done"
+CTL_FILE_OFFER = "file_offer"
+CTL_FILE_ACCEPT = "file_accept"
+CTL_FILE_REJECT = "file_reject"
+CTL_FILE_CHUNK = "file_chunk"
+CTL_FILE_COMPLETE = "file_complete"
+CTL_FILE_ERROR = "file_error"
 
 
 def new_message_id() -> str:

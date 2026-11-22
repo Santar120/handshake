@@ -129,13 +129,15 @@ mirrored. Replace that with a first-run flow (decided with user,
 
 ## Phase 5 — Direct file transfers
 
-- [ ] Direct transfer is the default: send a file offer and require recipient
+- [x] Direct transfer is the default: send a file offer and require recipient
       acceptance before transfer. No persistent shared archive by default.
-- [ ] Include one-time handling and recipient-local retention choices within
-      Direct mode.
-- [ ] Use the existing encrypted peer channel, bounded chunks, integrity
-      verification, acknowledgements, and resumability. Surface transfer
-      status and errors.
+- [ ] Add one-time handling and explicit recipient-local retention choices
+      within Direct mode.
+- [x] Use the existing encrypted peer channel, bounded ordered chunks, size
+      and SHA-256 verification, completion acknowledgement, and surfaced
+      transfer status/errors.
+- [ ] Add resume/retry after interruption and a transfer manager for active
+      and completed transfers.
 
 ## Phase 6 — Optional per-chat Partition storage
 

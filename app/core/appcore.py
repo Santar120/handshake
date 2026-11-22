@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import hashlib
 import json
 import logging
 import math
+import os
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -49,6 +52,12 @@ from ..protocol.messages import (
     CTL_SYNC_DONE,
     CTL_SYNC_EVENT,
     CTL_SYNC_REQUEST,
+    CTL_FILE_ACCEPT,
+    CTL_FILE_CHUNK,
+    CTL_FILE_COMPLETE,
+    CTL_FILE_ERROR,
+    CTL_FILE_OFFER,
+    CTL_FILE_REJECT,
     TYPE_CONTROL,
     TYPE_SYNC_STATE,
     TYPE_TEXT,
@@ -57,6 +66,10 @@ from ..protocol.messages import (
 from ..protocol.states import ConnState
 
 log = logging.getLogger(__name__)
+
+MAX_DIRECT_FILE_BYTES = 100 * 1024 * 1024
+FILE_CHUNK_BYTES = 64 * 1024
+MAX_PENDING_FILE_OFFERS = 8
 
 
 def _shared_state_signing_bytes(message: dict) -> bytes:
@@ -115,6 +128,8 @@ class AppCore(QObject):
     mirror_received = Signal(str)
     # An unconfigured device authenticated with the mirror key and asks permission.
     mirror_requested = Signal(str)
+    file_offer_received = Signal(str, object)
+    file_transfer_updated = Signal(str, str, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -163,6 +178,9 @@ class AppCore(QObject):
             tuple[str, str], asyncio.Future[None]
         ] = {}
         self._sync_done_received: set[tuple[str, str]] = set()
+        self._outgoing_files: dict[str, dict[str, Any]] = {}
+        self._incoming_file_offers: dict[str, dict[str, Any]] = {}
+        self._incoming_files: dict[str, dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -834,6 +852,385 @@ class AppCore(QObject):
         chat_settings[fingerprint_display] = enabled
         self.vault.update_settings(chat_archive_enabled=chat_settings)
 
+    def send_file(self, fingerprint_display: str, file_path: str | Path) -> str:
+        path = Path(file_path)
+        if not path.is_file():
+            raise ValueError("the selected file does not exist")
+        size = path.stat().st_size
+        if size > MAX_DIRECT_FILE_BYTES:
+            raise ValueError(
+                f"file exceeds the {MAX_DIRECT_FILE_BYTES // (1024 * 1024)} MiB limit"
+            )
+        if self.identity is None or self._connection_for(fingerprint_display) is None:
+            raise ConnectionError("connect to the peer before sending a file")
+        if len(self._outgoing_files) >= MAX_PENDING_FILE_OFFERS:
+            raise RuntimeError("too many pending file transfers")
+
+        transfer_id = secrets.token_urlsafe(16)
+        self._outgoing_files[transfer_id] = {
+            "peer": fingerprint_display,
+            "path": path,
+            "name": path.name,
+            "size": size,
+        }
+        try:
+            self._run(
+                self._send_transfer_control(
+                    fingerprint_display,
+                    CTL_FILE_OFFER,
+                    transfer_id=transfer_id,
+                    name=path.name,
+                    size=size,
+                )
+            )
+        except Exception:
+            self._outgoing_files.pop(transfer_id, None)
+            raise
+        self.file_transfer_updated.emit(
+            fingerprint_display, transfer_id, f"Offer sent: {path.name}"
+        )
+        return transfer_id
+
+    def accept_file(self, fingerprint_display: str, transfer_id: str, path: str | Path) -> None:
+        offer = self._incoming_file_offers.get(transfer_id)
+        if offer is None or offer["peer"] != fingerprint_display:
+            raise ValueError("file offer is no longer available")
+        destination = Path(path)
+        if not destination.name or not destination.parent.is_dir():
+            raise ValueError("choose a file in an existing folder")
+        temp_path = destination.with_name(
+            f".{destination.name}.{transfer_id}.part"
+        )
+        stream = temp_path.open("xb")
+        self._incoming_files[transfer_id] = {
+            **offer,
+            "path": destination,
+            "temp_path": temp_path,
+            "stream": stream,
+            "digest": hashlib.sha256(),
+            "next_index": 0,
+            "received": 0,
+        }
+        try:
+            self._run(
+                self._send_transfer_control(
+                    fingerprint_display,
+                    CTL_FILE_ACCEPT,
+                    transfer_id=transfer_id,
+                )
+            )
+        except Exception:
+            self._discard_incoming_file(transfer_id)
+            raise
+        self._incoming_file_offers.pop(transfer_id, None)
+        self.file_transfer_updated.emit(
+            fingerprint_display, transfer_id, "Download started"
+        )
+
+    def reject_file(self, fingerprint_display: str, transfer_id: str) -> None:
+        offer = self._incoming_file_offers.pop(transfer_id, None)
+        if offer is None or offer["peer"] != fingerprint_display:
+            return
+        self._run(
+            self._send_transfer_control(
+                fingerprint_display,
+                CTL_FILE_REJECT,
+                transfer_id=transfer_id,
+            )
+        )
+
+    async def _send_transfer_control(
+        self, fingerprint_display: str, subtype: str, **payload: Any
+    ) -> None:
+        connection = self._connection_for(fingerprint_display)
+        if connection is None or self.identity is None:
+            raise ConnectionError("not connected to that peer")
+        envelope = Envelope.control(
+            self.identity.fingerprint_display, 0, subtype, **payload
+        )
+        await connection.send_envelope(envelope)
+
+    def _handle_file_control(self, fingerprint_display: str, env: Envelope) -> None:
+        payload = env.payload
+        if not isinstance(payload, dict):
+            self.error.emit("received an invalid file-transfer message")
+            return
+        subtype = payload.get("subtype")
+        transfer_id = payload.get("transfer_id")
+        if (
+            not isinstance(transfer_id, str)
+            or len(transfer_id) != 22
+            or any(
+                character
+                not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                for character in transfer_id
+            )
+        ):
+            self.error.emit("received an invalid file-transfer ID")
+            return
+
+        if subtype == CTL_FILE_OFFER:
+            name, size = payload.get("name"), payload.get("size")
+            if (
+                not isinstance(name, str)
+                or not name
+                or len(name) > 255
+                or name in {".", ".."}
+                or Path(name).name != name
+                or type(size) is not int
+                or not 0 <= size <= MAX_DIRECT_FILE_BYTES
+                or transfer_id in self._incoming_file_offers
+                or transfer_id in self._incoming_files
+            ):
+                self.error.emit("received an invalid file offer")
+                return
+            if len(self._incoming_file_offers) >= MAX_PENDING_FILE_OFFERS:
+                self.error.emit("too many pending file offers")
+                asyncio.create_task(
+                    self._send_transfer_control(
+                        fingerprint_display,
+                        CTL_FILE_REJECT,
+                        transfer_id=transfer_id,
+                    )
+                )
+                return
+            offer = {
+                "peer": fingerprint_display,
+                "name": name,
+                "size": size,
+            }
+            self._incoming_file_offers[transfer_id] = offer
+            self.file_offer_received.emit(fingerprint_display, {
+                "transfer_id": transfer_id,
+                "name": name,
+                "size": size,
+            })
+        elif subtype == CTL_FILE_ACCEPT:
+            transfer = self._outgoing_files.get(transfer_id)
+            if transfer is None or transfer["peer"] != fingerprint_display:
+                return
+            asyncio.create_task(self._send_file_contents(transfer_id))
+        elif subtype == CTL_FILE_REJECT:
+            transfer = self._outgoing_files.get(transfer_id)
+            if transfer is not None and transfer["peer"] == fingerprint_display:
+                self._outgoing_files.pop(transfer_id, None)
+                self.file_transfer_updated.emit(
+                    fingerprint_display, transfer_id, "Recipient declined"
+                )
+        elif subtype == CTL_FILE_CHUNK:
+            self._receive_file_chunk(fingerprint_display, transfer_id, payload)
+        elif subtype == CTL_FILE_COMPLETE:
+            if payload.get("ack") is True:
+                transfer = self._outgoing_files.get(transfer_id)
+                if transfer is not None and transfer["peer"] == fingerprint_display:
+                    self._outgoing_files.pop(transfer_id, None)
+                    self.file_transfer_updated.emit(
+                        fingerprint_display, transfer_id, "Delivered and verified"
+                    )
+            else:
+                self._complete_incoming_file(
+                    fingerprint_display, transfer_id, payload
+                )
+        elif subtype == CTL_FILE_ERROR:
+            transfer = self._outgoing_files.get(transfer_id)
+            if transfer is not None and transfer["peer"] == fingerprint_display:
+                self._outgoing_files.pop(transfer_id, None)
+                self.file_transfer_updated.emit(
+                    fingerprint_display,
+                    transfer_id,
+                    str(payload.get("reason", "Transfer failed"))[:256],
+                )
+
+    async def _send_file_contents(self, transfer_id: str) -> None:
+        transfer = self._outgoing_files.get(transfer_id)
+        if transfer is None:
+            return
+        path: Path = transfer["path"]
+        connection = self._connection_for(transfer["peer"])
+        if connection is None:
+            self._outgoing_files.pop(transfer_id, None)
+            return
+        digest = hashlib.sha256()
+        sent = 0
+        try:
+            with path.open("rb") as source:
+                index = 0
+                while chunk := source.read(FILE_CHUNK_BYTES):
+                    digest.update(chunk)
+                    sent += len(chunk)
+                    if sent > transfer["size"]:
+                        raise ValueError("file changed while it was being sent")
+                    envelope = Envelope.control(
+                        self.identity.fingerprint_display,
+                        0,
+                        CTL_FILE_CHUNK,
+                        transfer_id=transfer_id,
+                        index=index,
+                        data=b64_encode(chunk),
+                    )
+                    await connection.send_envelope(envelope)
+                    index += 1
+            if sent != transfer["size"]:
+                raise ValueError("file changed while it was being sent")
+            await connection.send_envelope(
+                Envelope.control(
+                    self.identity.fingerprint_display,
+                    0,
+                    CTL_FILE_COMPLETE,
+                    transfer_id=transfer_id,
+                    size=sent,
+                    sha256=digest.hexdigest(),
+                )
+            )
+            self.file_transfer_updated.emit(
+                transfer["peer"], transfer_id, "Awaiting verification"
+            )
+        except Exception as exc:
+            self._outgoing_files.pop(transfer_id, None)
+            self.error.emit(f"file transfer failed: {exc}")
+            self.file_transfer_updated.emit(
+                transfer["peer"], transfer_id, "Transfer failed"
+            )
+        except asyncio.CancelledError:
+            self._outgoing_files.pop(transfer_id, None)
+            raise
+
+    def _receive_file_chunk(
+        self, fingerprint_display: str, transfer_id: str, payload: dict[str, Any]
+    ) -> None:
+        transfer = self._incoming_files.get(transfer_id)
+        if transfer is None or transfer["peer"] != fingerprint_display:
+            return
+        index, encoded = payload.get("index"), payload.get("data")
+        max_encoded = ((FILE_CHUNK_BYTES + 2) // 3) * 4
+        if (
+            type(index) is not int
+            or index != transfer["next_index"]
+            or not isinstance(encoded, str)
+            or len(encoded) > max_encoded
+        ):
+            self._discard_incoming_file(transfer_id)
+            self.error.emit("received an out-of-order file chunk")
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="invalid chunk order",
+            )
+            return
+        try:
+            chunk = b64_decode(encoded)
+        except (binascii.Error, ValueError, TypeError):
+            self._discard_incoming_file(transfer_id)
+            self.error.emit("received an invalid file chunk")
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="invalid chunk encoding",
+            )
+            return
+        expected_length = min(
+            FILE_CHUNK_BYTES,
+            transfer["size"] - transfer["received"],
+        )
+        if not expected_length or len(chunk) != expected_length:
+            self._discard_incoming_file(transfer_id)
+            self.error.emit("file chunk size did not match the offer")
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="invalid chunk size",
+            )
+            return
+        try:
+            transfer["stream"].write(chunk)
+            transfer["digest"].update(chunk)
+            transfer["received"] += len(chunk)
+            transfer["next_index"] += 1
+        except OSError as exc:
+            self._discard_incoming_file(transfer_id)
+            self.error.emit(f"could not write received file: {exc}")
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="could not write destination",
+            )
+
+    def _complete_incoming_file(
+        self, fingerprint_display: str, transfer_id: str, payload: dict[str, Any]
+    ) -> None:
+        transfer = self._incoming_files.get(transfer_id)
+        if transfer is None or transfer["peer"] != fingerprint_display:
+            return
+        valid = (
+            type(payload.get("size")) is int
+            and payload["size"] == transfer["size"] == transfer["received"]
+            and isinstance(payload.get("sha256"), str)
+            and payload["sha256"] == transfer["digest"].hexdigest()
+        )
+        if not valid:
+            self._discard_incoming_file(transfer_id)
+            self.error.emit("download failed integrity verification")
+            self.file_transfer_updated.emit(
+                fingerprint_display, transfer_id, "Integrity check failed"
+            )
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="integrity verification failed",
+            )
+            return
+        try:
+            transfer["stream"].close()
+            os.replace(transfer["temp_path"], transfer["path"])
+        except OSError as exc:
+            self._discard_incoming_file(transfer_id)
+            self.error.emit(f"could not save received file: {exc}")
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="could not save file",
+            )
+            return
+        self._incoming_files.pop(transfer_id, None)
+        self._schedule_transfer_control(
+            fingerprint_display,
+            CTL_FILE_COMPLETE,
+            transfer_id=transfer_id,
+            ack=True,
+        )
+        self.file_transfer_updated.emit(
+            fingerprint_display, transfer_id, f"Downloaded: {transfer['name']}"
+        )
+
+    def _schedule_transfer_control(
+        self, fingerprint_display: str, subtype: str, **payload: Any
+    ) -> None:
+        async def send() -> None:
+            try:
+                await self._send_transfer_control(
+                    fingerprint_display, subtype, **payload
+                )
+            except Exception as exc:
+                self.error.emit(f"file transfer control failed: {exc}")
+
+        try:
+            asyncio.get_running_loop().create_task(send())
+        except RuntimeError:
+            self._run(send())
+
+    def _discard_incoming_file(self, transfer_id: str) -> None:
+        transfer = self._incoming_files.pop(transfer_id, None)
+        if transfer is None:
+            return
+        transfer["stream"].close()
+        transfer["temp_path"].unlink(missing_ok=True)
+
     def mirror_sync_status(self) -> dict[str, tuple[bool, int]]:
         """Return connection state and unacknowledged event count per mirror."""
         if self.vault is None or self.archive is None:
@@ -1390,6 +1787,19 @@ class AppCore(QObject):
                 else None
             )
             self.mirror_received.emit(fp)
+        elif env.type == TYPE_CONTROL and env.payload.get("subtype") in {
+            CTL_FILE_OFFER,
+            CTL_FILE_ACCEPT,
+            CTL_FILE_REJECT,
+            CTL_FILE_CHUNK,
+            CTL_FILE_COMPLETE,
+            CTL_FILE_ERROR,
+        }:
+            if env.sender != fp:
+                self.error.emit("file-transfer sender did not match the peer")
+                return
+            self._handle_file_control(fp, env)
+            return
         elif (
             env.type == TYPE_CONTROL
             and env.payload.get("subtype") == CTL_SYNC_EVENT
@@ -1866,6 +2276,18 @@ class AppCore(QObject):
         self._mirror_request_device_ids.pop(fp, None)
         self._mirror_request_device_public_keys.pop(fp, None)
         self._mirror_request_addresses.pop(fp, None)
+        for transfer_id, transfer in list(self._outgoing_files.items()):
+            if transfer["peer"] == fp:
+                self._outgoing_files.pop(transfer_id, None)
+                self.file_transfer_updated.emit(
+                    fp, transfer_id, "Transfer stopped: connection lost"
+                )
+        for transfer_id, offer in list(self._incoming_file_offers.items()):
+            if offer["peer"] == fp:
+                self._incoming_file_offers.pop(transfer_id, None)
+        for transfer_id, transfer in list(self._incoming_files.items()):
+            if transfer["peer"] == fp:
+                self._discard_incoming_file(transfer_id)
         self.connection_lost.emit(fp, reason or "connection lost")
 
     @staticmethod

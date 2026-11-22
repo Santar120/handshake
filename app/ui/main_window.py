@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QStandardPaths, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
     QFrame,
+    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -145,7 +147,10 @@ class ChatView(QWidget):
         send_btn = QPushButton("Send")
         send_btn.setObjectName("primary")
         send_btn.clicked.connect(self._send)
+        file_btn = QPushButton("Send file…")
+        file_btn.clicked.connect(self._select_file)
         input_row.addWidget(self._input, 1)
+        input_row.addWidget(file_btn)
         input_row.addWidget(send_btn)
         root.addLayout(input_row)
 
@@ -340,6 +345,17 @@ class ChatView(QWidget):
             # locally (it is styled as "mine" by _add_bubble).
             self._add_bubble(env)
 
+    def _select_file(self) -> None:
+        if self._peer_fp is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Send a file")
+        if not path:
+            return
+        try:
+            self._core.send_file(self._peer_fp, path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Send file", str(exc))
+
     def _on_connect(self) -> None:
         if self._peer_fp is not None:
             self._core.connect(self._peer_fp)
@@ -472,6 +488,8 @@ class MainWindow(QMainWindow):
         core.discovery_stopped.connect(self._on_discovery_stopped)
         core.mirror_received.connect(self._on_mirror_received)
         core.mirror_requested.connect(self._on_mirror_requested)
+        core.file_offer_received.connect(self._on_file_offer)
+        core.file_transfer_updated.connect(self._on_file_transfer_updated)
 
         # -- screen lock ------------------------------------------------------
         # Re-lock when the OS screen locks (e.g. laptop lid closed / screen
@@ -875,6 +893,60 @@ class MainWindow(QMainWindow):
 
     def _on_error(self, message: str) -> None:
         self._status.showMessage(message, 8000)
+
+    def _on_file_offer(self, fp: str, offer: dict) -> None:
+        peer = next(
+            (peer for peer in self._core.peers() if peer.fingerprint_display == fp),
+            None,
+        )
+        if peer is None:
+            self._core.reject_file(fp, offer["transfer_id"])
+            return
+        size = offer["size"]
+        size_text = (
+            f"{size / (1024 * 1024):.1f} MiB"
+            if size >= 1024 * 1024
+            else f"{size / 1024:.1f} KiB"
+        )
+        answer = QMessageBox.question(
+            self,
+            "Incoming file",
+            f"{peer.alias} wants to send {offer['name']} ({size_text}).\n\n"
+            "Choose whether to accept this file.",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Save:
+            self._core.reject_file(fp, offer["transfer_id"])
+            return
+        downloads = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save incoming file",
+            str(Path(downloads) / offer["name"]),
+        )
+        if not path:
+            self._core.reject_file(fp, offer["transfer_id"])
+            return
+        try:
+            self._core.accept_file(fp, offer["transfer_id"], path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Receive file", str(exc))
+            self._core.reject_file(fp, offer["transfer_id"])
+
+    def _on_file_transfer_updated(
+        self, fp: str, transfer_id: str, status: str
+    ) -> None:
+        peer = next(
+            (peer for peer in self._core.peers() if peer.fingerprint_display == fp),
+            None,
+        )
+        label = peer.alias if peer is not None else "Peer"
+        self._status.showMessage(
+            f"{label}: {status} ({transfer_id[:8]})", 10000
+        )
 
     def _on_mirror_received(self, source_fp: str) -> None:
         """A connected device sent us its identity bundle (add-device).

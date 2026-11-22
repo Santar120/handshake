@@ -41,6 +41,12 @@ from ..protocol.handshake import (
 from ..protocol.messages import (
     CTL_CONNECT,
     CTL_DISCONNECT,
+    CTL_FILE_ACCEPT,
+    CTL_FILE_CHUNK,
+    CTL_FILE_COMPLETE,
+    CTL_FILE_ERROR,
+    CTL_FILE_OFFER,
+    CTL_FILE_REJECT,
     CTL_KEYCHECK,
     CTL_MIRROR,
     CTL_MIRROR_REQUEST,
@@ -487,6 +493,12 @@ class PeerConnection:
                 CTL_ROTATE,
                 CTL_MIRROR,
                 CTL_MIRROR_REQUEST,
+                CTL_FILE_OFFER,
+                CTL_FILE_ACCEPT,
+                CTL_FILE_REJECT,
+                CTL_FILE_CHUNK,
+                CTL_FILE_COMPLETE,
+                CTL_FILE_ERROR,
             ) and self._on_message:
                 self._on_message(env)
             # pong / connect / keycheck: nothing to do here

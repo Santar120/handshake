@@ -233,6 +233,12 @@ HELLO_ACK: b"HELLO_ACK-v1" || ... (same fields)
 | `sync_event` | `device_id`, `session_id`, `event_id`, `peer`, `envelope` | deliver one archived message to an authenticated mirror |
 | `sync_ack` | `device_id`, `session_id`, `event_id` | acknowledge durable receipt of a sync event |
 | `sync_done` | `device_id`, `session_id` | signal that this device has sent its current backlog |
+| `file_offer` | `transfer_id`, `name`, `size` | offer a direct transfer (maximum 100 MiB) |
+| `file_accept` | `transfer_id` | accept an offered direct transfer |
+| `file_reject` | `transfer_id` | decline an offered direct transfer |
+| `file_chunk` | `transfer_id`, `index`, `data` | ordered base64 chunk (maximum 64 KiB before encoding) |
+| `file_complete` | `transfer_id`, `size`, `sha256` | finish a transfer; receiver replies with `ack: true` only after verifying and saving it |
+| `file_error` | `transfer_id`, `reason` | report a transfer failure |
 
 Sync control messages are accepted only on an authenticated same-identity
 connection, and their device and session IDs must match that connection.
@@ -247,6 +253,13 @@ the explicitly selected shared-setting names, and values for those settings.
 Mirrors accept snapshots only from the configured primary device and apply
 only revisions newer than their stored revision. Peer credentials in a
 snapshot are sent only inside the encrypted, trusted-mirror channel.
+
+Direct file transfers use the authenticated peer connection and are not
+archived automatically. The receiver chooses whether to accept and where to
+save the file. Chunks must arrive in order; the receiver verifies the declared
+size and SHA-256 digest before atomically moving the temporary file to the
+chosen destination. The initial implementation does not resume a transfer
+after a connection loss.
 
 ## 8. Heartbeats & drop detection
 
