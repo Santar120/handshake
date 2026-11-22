@@ -20,6 +20,12 @@ QMainWindow, QWidget {
 QLabel#h1 { font-size: 22px; font-weight: 600; }
 QLabel#h2 { font-size: 17px; font-weight: 600; }
 QLabel#muted { color: #8a8f98; }
+QWidget#identityField,
+QLabel#identityFieldLabel,
+QLabel#mono,
+QLabel#fingerprint {
+    background-color: transparent;
+}
 QLabel#mono { font-family: Menlo, "SF Mono", Consolas, "DejaVu Sans Mono", monospace; }
 QLabel#fingerprint {
     font-family: Menlo, "SF Mono", Consolas, "DejaVu Sans Mono", monospace;

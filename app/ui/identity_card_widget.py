@@ -89,11 +89,12 @@ class IdentityCardWidget(QFrame):
 
     def _field(self, name: str, value: str) -> QWidget:
         w = QWidget()
+        w.setObjectName("identityField")
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(1)
         label = QLabel(name)
-        label.setObjectName("muted")
+        label.setObjectName("identityFieldLabel")
         mono = mono_label(value)
         mono.setWordWrap(True)
         v.addWidget(label)

@@ -590,6 +590,9 @@ class MainWindow(QMainWindow):
             self._sidebar_nav_layout.setDirection(
                 QBoxLayout.Direction.TopToBottom
             )
+            self._sidebar_nav_layout.setSpacing(10)
+            self._sidebar_nav_layout.setStretch(1, 0)
+            self._sidebar_nav_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
             self._sidebar_content.hide()
             self._identity_button.setText("")
             self._identity_button.setFixedWidth(30)
@@ -602,6 +605,9 @@ class MainWindow(QMainWindow):
             self._sidebar_nav_layout.setDirection(
                 QBoxLayout.Direction.LeftToRight
             )
+            self._sidebar_nav_layout.setSpacing(6)
+            self._sidebar_nav_layout.setStretch(1, 1)
+            self._sidebar_nav_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
             self._sidebar_content.show()
             self._identity_button.setText("My Identity")
             self._identity_button.setMinimumWidth(0)

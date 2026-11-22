@@ -43,6 +43,8 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
             window._sidebar_nav_layout.direction()
             == QBoxLayout.Direction.TopToBottom
         )
+        assert window._sidebar_nav_layout.stretch(1) == 0
+        assert window._sidebar_nav_layout.spacing() == 10
         assert window._identity_button.text() == ""
         assert not window._identity_button.icon().isNull()
         assert window._identity_button.toolTip() == "My Identity"
@@ -55,5 +57,6 @@ def test_identity_action_sits_by_hamburger_and_compacts_when_collapsed(
             window._sidebar_nav_layout.direction()
             == QBoxLayout.Direction.LeftToRight
         )
+        assert window._sidebar_nav_layout.stretch(1) == 1
     finally:
         window.close()
