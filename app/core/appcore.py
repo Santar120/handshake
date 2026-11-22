@@ -108,6 +108,7 @@ class AppCore(QObject):
     # LAN discovery: (alias, fingerprint_display, host, port, beacon_text)
     peer_discovered = Signal(str, str, str, int, str)
     peers_changed = Signal()
+    presence_changed = Signal(str)
     settings_changed = Signal()
     discovery_stopped = Signal()
     # A peer sent us its identity bundle (add-device mirror). Source fp display.
@@ -127,6 +128,11 @@ class AppCore(QObject):
         self.dialer: Dialer | None = None
         self.discovery: Discovery | None = None
         self._discovery_timer: threading.Timer | None = None
+        self._manual_discovery_active = False
+        self._presence_seen_at: dict[str, float] = {}
+        self._auto_connect_attempted_at: dict[str, float] = {}
+        self._auto_connect_suppressed: set[str] = set()
+        self._auto_connect_tasks: set[asyncio.Task] = set()
         self._inactivity_lock: threading.Timer | None = None
         self._stopped = False
         # (source_fp_display, bundle_text) when a mirror is awaiting confirm.
@@ -204,6 +210,17 @@ class AppCore(QObject):
         if self._mirror_sync_task is not None and not self._mirror_sync_task.done():
             self._mirror_sync_task.cancel()
             await asyncio.gather(self._mirror_sync_task, return_exceptions=True)
+        if self._discovery_timer is not None:
+            self._discovery_timer.cancel()
+            self._discovery_timer = None
+        self._manual_discovery_active = False
+        for task in self._auto_connect_tasks:
+            task.cancel()
+        if self._auto_connect_tasks:
+            await asyncio.gather(
+                *self._auto_connect_tasks, return_exceptions=True
+            )
+        self._auto_connect_tasks.clear()
         if self.dialer is not None:
             await self.dialer.stop()
         if self.listener is not None:
@@ -317,6 +334,9 @@ class AppCore(QObject):
 
     def _adopt_vault(self, vault: Vault) -> None:
         self.vault = vault
+        self._presence_seen_at.clear()
+        self._auto_connect_attempted_at.clear()
+        self._auto_connect_suppressed.clear()
         self.archive = Archive(vault._key)
         self.dialer = Dialer(
             vault.identity,
@@ -345,6 +365,7 @@ class AppCore(QObject):
         )
         self._run(self.listener.start("0.0.0.0", vault.settings.listen_port))
         self._ensure_lan_ip()
+        self._sync_discovery_service()
         self._schedule_mirror_sync(connect_all=True)
 
     def _ensure_lan_ip(self) -> None:
@@ -456,6 +477,9 @@ class AppCore(QObject):
         fingerprint = fingerprint_parse(fingerprint_display)
         existed = self.vault.find_peer_by_fingerprint(fingerprint) is not None
         self.vault.remove_peer(fingerprint)
+        self._presence_seen_at.pop(fingerprint_display, None)
+        self._auto_connect_attempted_at.pop(fingerprint_display, None)
+        self._auto_connect_suppressed.discard(fingerprint_display)
         if existed:
             self._queue_shared_state_snapshot()
 
@@ -525,7 +549,7 @@ class AppCore(QObject):
     # -- LAN discovery -----------------------------------------------------
 
     def discovery_active(self) -> bool:
-        return self.discovery is not None
+        return self._manual_discovery_active
 
     def start_discovery(self, duration: float = 120.0) -> bool:
         """Start opt-in, time-limited LAN discovery.
@@ -535,21 +559,17 @@ class AppCore(QObject):
         False (and emits ``error``) if the channel port could not be bound.
         """
         assert self.vault is not None
-        if self.discovery is not None:
+        if self._manual_discovery_active:
             return True
-        self.discovery = Discovery(
-            self.vault.identity,
-            on_discovered=self._on_peer_discovered,
-            advertised_port=self.vault.settings.listen_port,
-            advertised_address=self.advertised_address(),
-        )
-        try:
-            self._run(self.discovery.start())
-        except OSError as exc:
-            self.discovery = None
-            self.error.emit(f"Could not start peer discovery: {exc}")
+        if self.discovery is not None:
+            self._run(self.discovery.reset_seen())
+        self._manual_discovery_active = True
+        if not self._sync_discovery_service():
+            self._manual_discovery_active = False
             return False
         # Time-limited: auto-stop after the given duration.
+        if self._discovery_timer is not None:
+            self._discovery_timer.cancel()
         self._discovery_timer = threading.Timer(duration, self.stop_discovery)
         self._discovery_timer.daemon = True
         self._discovery_timer.start()
@@ -559,22 +579,131 @@ class AppCore(QObject):
         if self._discovery_timer is not None:
             self._discovery_timer.cancel()
             self._discovery_timer = None
-        if self.discovery is None:
-            return
-        discovery, self.discovery = self.discovery, None
+        was_active = self._manual_discovery_active
+        self._manual_discovery_active = False
         try:
-            self._run(discovery.stop())
+            self._sync_discovery_service()
         except RuntimeError:
             pass  # loop already closed
-        self.discovery_stopped.emit()
+        if was_active:
+            self.discovery_stopped.emit()
+
+    def _sync_discovery_service(self) -> bool:
+        if self.vault is None:
+            return False
+        settings = self.vault.settings
+        should_listen = (
+            self._manual_discovery_active
+            or settings.presence_enabled
+            or settings.auto_connect_enabled
+        )
+        should_announce = (
+            self._manual_discovery_active or settings.presence_enabled
+        )
+        if not should_listen:
+            if self.discovery is not None:
+                discovery, self.discovery = self.discovery, None
+                self._run(discovery.stop())
+            return True
+        if self.discovery is None:
+            discovery = Discovery(
+                self.vault.identity,
+                on_discovered=self._on_peer_discovered,
+                on_peer_seen=self._on_peer_seen,
+                advertised_port=settings.listen_port,
+                advertised_address=self.advertised_address(),
+                announce_enabled=should_announce,
+            )
+            try:
+                self._run(discovery.start())
+            except OSError as exc:
+                self.error.emit(f"Could not start peer discovery: {exc}")
+                return False
+            self.discovery = discovery
+            return True
+        self._run(self.discovery.set_announcing(should_announce))
+        return True
 
     def _on_peer_discovered(self, peer, source_ip: str, beacon: bytes) -> None:
+        if not self._manual_discovery_active:
+            return
         # Runs on the loop thread; emit a Qt signal for the UI.
         host = source_ip or (peer.address or "")
         port = peer.port or (self.vault.settings.listen_port if self.vault else 0)
         self.peer_discovered.emit(
             peer.alias, peer.fingerprint_display, host, port, beacon.decode("utf-8")
         )
+
+    def _on_peer_seen(self, peer, source_ip: str, beacon: bytes) -> None:
+        fingerprint = peer.fingerprint_display
+        self._presence_seen_at[fingerprint] = time.monotonic()
+        self.presence_changed.emit(fingerprint)
+        if (
+            self.vault is None
+            or not self.vault.settings.auto_connect_enabled
+            or fingerprint in self._auto_connect_suppressed
+            or self.is_connected(fingerprint)
+        ):
+            return
+        try:
+            saved_peer = self.vault.find_peer_by_fingerprint(
+                fingerprint_parse(fingerprint)
+            )
+        except ValueError:
+            return
+        if saved_peer is None:
+            return
+        now = time.monotonic()
+        if (
+            now - self._auto_connect_attempted_at.get(fingerprint, 0.0)
+            < 15.0
+        ):
+            return
+        self._auto_connect_attempted_at[fingerprint] = now
+        host = source_ip or peer.address or saved_peer.host
+        port = peer.port or saved_peer.port
+        task = asyncio.create_task(
+            self._auto_connect_known_peer(saved_peer, host, port)
+        )
+        self._auto_connect_tasks.add(task)
+        task.add_done_callback(self._auto_connect_tasks.discard)
+
+    async def _auto_connect_known_peer(
+        self, saved_peer: Peer, host: str, port: int
+    ) -> None:
+        if self.dialer is None or self.vault is None:
+            return
+        fingerprint = saved_peer.fingerprint_display
+        if (
+            not self.vault.settings.auto_connect_enabled
+            or fingerprint in self._auto_connect_suppressed
+            or self.is_connected(fingerprint)
+        ):
+            return
+        peer = Peer(
+            alias=saved_peer.alias,
+            x25519_pub=saved_peer.x25519_pub,
+            ed25519_pub=saved_peer.ed25519_pub,
+            host=host,
+            port=port,
+            psk=saved_peer.psk,
+        )
+        try:
+            conn = await self.dialer.connect(peer)
+            await conn.wait_connected()
+        except (HandshakeError, OSError, asyncio.TimeoutError, ConnectionError) as exc:
+            log.info("auto-connect to %s failed: %s", fingerprint, exc)
+
+    def peer_presence_state(self, fingerprint_display: str) -> str:
+        if self.is_connected(fingerprint_display):
+            return "connected"
+        if self.peer_recently_seen(fingerprint_display):
+            return "available"
+        return "offline"
+
+    def peer_recently_seen(self, fingerprint_display: str) -> bool:
+        last_seen = self._presence_seen_at.get(fingerprint_display)
+        return last_seen is not None and time.monotonic() - last_seen <= 6.0
 
     # -- connections -------------------------------------------------------
 
@@ -589,12 +718,14 @@ class AppCore(QObject):
         if peer is None:
             self.error.emit(f"unknown peer: {fingerprint_display}")
             return
+        self._auto_connect_suppressed.discard(peer.fingerprint_display)
         try:
             self._run(self.dialer.connect(peer))
         except (OSError, asyncio.TimeoutError, HandshakeError) as exc:
             self.error.emit(f"connect failed: {exc}")
 
     def disconnect(self, fingerprint_display: str) -> None:
+        self._auto_connect_suppressed.add(fingerprint_display)
         if self.dialer is not None:
             self._run(self.dialer.disconnect(fingerprint_display))
         if self.listener is not None:
@@ -944,6 +1075,22 @@ class AppCore(QObject):
         if new_port != old_port and self.listener is not None:
             self._run(self.listener.stop())
             self._run(self.listener.start("0.0.0.0", new_port))
+        if new_port != old_port and self.discovery is not None:
+            discovery, self.discovery = self.discovery, None
+            self._run(discovery.stop())
+        if {"presence_enabled", "auto_connect_enabled"} & kwargs.keys() or (
+            new_port != old_port
+        ):
+            self._sync_discovery_service()
+        if kwargs.get("auto_connect_enabled") is False:
+            self._schedule_coroutine(self._cancel_auto_connect_attempts())
+
+    async def _cancel_auto_connect_attempts(self) -> None:
+        tasks = list(self._auto_connect_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _disconnect_trusted_mirror(self, device_id: str) -> None:
         conn = self._connection_for_device(device_id)
@@ -1100,6 +1247,16 @@ class AppCore(QObject):
         source_fp, bundle = self._pending_mirror
         source_device_id = self._pending_mirror_source_device_id
         source_device_public_key = self._pending_mirror_source_device_public_key
+        local_presence_enabled = (
+            self.vault.settings.presence_enabled
+            if self.vault is not None
+            else False
+        )
+        local_auto_connect_enabled = (
+            self.vault.settings.auto_connect_enabled
+            if self.vault is not None
+            else False
+        )
         try:
             vault = Vault.import_bundle(
                 bundle, vault_path(), pin, archive_dir(), replace=True
@@ -1147,6 +1304,8 @@ class AppCore(QObject):
             )
         if self._mirror_setup_listen_port is not None:
             vault.settings.listen_port = self._mirror_setup_listen_port
+        vault.settings.presence_enabled = local_presence_enabled
+        vault.settings.auto_connect_enabled = local_auto_connect_enabled
         vault.save()
         self._mirror_setup_device_id = None
         self._mirror_setup_signing_key = None

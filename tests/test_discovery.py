@@ -109,6 +109,32 @@ def test_handle_beacon_dedupes_per_session():
     assert len(found) == 1
 
 
+def test_handle_beacon_reports_repeated_presence():
+    alice = new_identity("Alice")
+    bob = new_identity("Bob")
+    found: list = []
+    seen: list = []
+    disc = Discovery(
+        alice,
+        on_discovered=lambda peer, src, beacon: found.append((peer, src, beacon)),
+        on_peer_seen=lambda peer, src, beacon: seen.append((peer, src, beacon)),
+        advertised_port=12345,
+    )
+    beacon = _beacon_for(bob, 41337)
+
+    disc._handle_beacon(beacon, "10.0.0.5")
+    disc._handle_beacon(beacon, "10.0.0.5")
+    asyncio.run(disc.reset_seen())
+    disc._handle_beacon(beacon, "10.0.0.5")
+
+    assert len(found) == 2
+    assert len(seen) == 3
+    assert all(
+        entry[0].fingerprint_display == bob.fingerprint_display
+        for entry in seen
+    )
+
+
 def test_beacon_is_parseable_identity_card():
     """The UI hands the beacon straight to add_peer → parse_card must accept it."""
     bob = new_identity("Bob")
@@ -156,10 +182,15 @@ def test_receive_path_end_to_end():
 
 async def _lifecycle() -> None:
     alice = new_identity("Alice")
-    disc = _make_discovery(alice, [], channel_port=0)
+    disc = _make_discovery(alice, [], channel_port=0, announce_enabled=False)
     await disc.start()
     try:
         assert disc.port > 0
+        assert disc._announce_task is None
+        await disc.set_announcing(True)
+        assert disc._announce_task is not None
+        await disc.set_announcing(False)
+        assert disc._announce_task is None
     finally:
         await disc.stop()
     # Stopping twice must be safe.

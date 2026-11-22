@@ -6,7 +6,7 @@ import json
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -415,6 +415,7 @@ class MainWindow(QMainWindow):
         core.error.connect(self._on_error)
         core.peer_discovered.connect(self._on_peer_discovered)
         core.peers_changed.connect(self.refresh_peers)
+        core.presence_changed.connect(self._on_presence_changed)
         core.discovery_stopped.connect(self._on_discovery_stopped)
         core.mirror_received.connect(self._on_mirror_received)
         core.mirror_requested.connect(self._on_mirror_requested)
@@ -424,6 +425,9 @@ class MainWindow(QMainWindow):
         # locked), not on a fixed inactivity timer.
         self._screen_lock_watcher = ScreenLockWatcher(self)
         self._screen_lock_watcher.locked.connect(self.lock)
+        self._presence_timer = QTimer(self)
+        self._presence_timer.setInterval(2000)
+        self._presence_timer.timeout.connect(self._refresh_peer_presence)
 
         self.refresh_identity()
         self.refresh_peers()
@@ -478,20 +482,64 @@ class MainWindow(QMainWindow):
     def refresh_peers(self) -> None:
         self._peer_list.blockSignals(True)
         current = self._current_peer_fp()
+        peers = self._core.peers()
         self._peer_list.clear()
-        for peer in self._core.peers():
-            item = QListWidgetItem(self._peer_item_text(peer))
+        for peer in peers:
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, peer.fingerprint_display)
+            self._update_peer_item(item, peer)
             self._peer_list.addItem(item)
             if peer.fingerprint_display == current:
                 self._peer_list.setCurrentItem(item)
+        if any(
+            self._core.peer_recently_seen(peer.fingerprint_display)
+            for peer in peers
+        ):
+            if not self._presence_timer.isActive():
+                self._presence_timer.start()
+        else:
+            self._presence_timer.stop()
         self._peer_list.blockSignals(False)
         self._update_statusbar()
 
-    def _peer_item_text(self, peer: Peer) -> str:
-        connected = self._core.is_connected(peer.fingerprint_display)
-        mark = "●" if connected else "○"
-        return f"{mark} {peer.alias}  ({peer.transport})"
+    def _update_peer_item(self, item: QListWidgetItem, peer: Peer) -> None:
+        state = self._core.peer_presence_state(peer.fingerprint_display)
+        colors = {
+            "connected": ("#35c46a", "Connected"),
+            "available": ("#ed5a5a", "Available, not connected"),
+            "offline": ("#8b929c", "Offline"),
+        }
+        color, description = colors[state]
+        item.setText(f"● {peer.alias}  ({peer.transport})")
+        item.setForeground(QBrush(QColor(color)))
+        item.setToolTip(description)
+
+    def _refresh_peer_presence(self) -> None:
+        peers = {peer.fingerprint_display: peer for peer in self._core.peers()}
+        recently_seen = False
+        for index in range(self._peer_list.count()):
+            item = self._peer_list.item(index)
+            peer = peers.get(item.data(Qt.ItemDataRole.UserRole))
+            if peer is not None:
+                self._update_peer_item(item, peer)
+                recently_seen |= self._core.peer_recently_seen(
+                    peer.fingerprint_display
+                )
+        if not recently_seen:
+            self._presence_timer.stop()
+
+    def _on_presence_changed(self, fingerprint_display: str) -> None:
+        peers = {peer.fingerprint_display: peer for peer in self._core.peers()}
+        peer = peers.get(fingerprint_display)
+        if peer is None:
+            return
+        if not self._presence_timer.isActive():
+            self._presence_timer.start()
+        for index in range(self._peer_list.count()):
+            item = self._peer_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == fingerprint_display:
+                self._update_peer_item(item, peer)
+                return
 
     def _current_peer_fp(self) -> str | None:
         item = self._peer_list.currentItem()
@@ -703,6 +751,8 @@ class MainWindow(QMainWindow):
                 self._core.update_settings(
                     listen_port=dlg._settings.listen_port,
                     archive_enabled=dlg._settings.archive_enabled,
+                    presence_enabled=dlg._settings.presence_enabled,
+                    auto_connect_enabled=dlg._settings.auto_connect_enabled,
                     public_ip=dlg._settings.public_ip,
                     lan_ip=dlg._settings.lan_ip,
                     custom_url=dlg._settings.custom_url,

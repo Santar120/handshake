@@ -148,6 +148,23 @@ def test_update_settings(tmp_path: Path):
         vault.update_settings(nope=1)
 
 
+def test_presence_settings_default_off_and_persist(tmp_path: Path):
+    settings = Settings.from_dict({})
+    assert settings.presence_enabled is False
+    assert settings.auto_connect_enabled is False
+
+    vault = Vault.create(tmp_path / "vault.json", new_identity("Alice"), None)
+    vault.update_settings(presence_enabled=True, auto_connect_enabled=True)
+    reopened = Vault.open(tmp_path / "vault.json", None)
+    assert reopened.settings.presence_enabled is True
+    assert reopened.settings.auto_connect_enabled is True
+
+    with pytest.raises(ValueError, match="invalid presence setting"):
+        Settings.from_dict({"presence_enabled": 1})
+    with pytest.raises(ValueError, match="invalid auto-connect setting"):
+        Settings.from_dict({"auto_connect_enabled": "yes"})
+
+
 def test_shared_settings_and_primary_device_persist(tmp_path: Path):
     path = tmp_path / "vault.json"
     vault = Vault.create(path, new_identity("Alice"), None)

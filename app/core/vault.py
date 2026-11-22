@@ -203,6 +203,8 @@ class Settings:
     shared_settings: list[str] = field(default_factory=list)
     shared_state_version: int = 0
     revoked_mirror_ids: list[str] = field(default_factory=list)
+    presence_enabled: bool = False
+    auto_connect_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not self.primary_device_id:
@@ -237,6 +239,8 @@ class Settings:
             "shared_settings": list(self.shared_settings),
             "shared_state_version": self.shared_state_version,
             "revoked_mirror_ids": list(self.revoked_mirror_ids),
+            "presence_enabled": self.presence_enabled,
+            "auto_connect_enabled": self.auto_connect_enabled,
         }
 
     @classmethod
@@ -289,6 +293,12 @@ class Settings:
             )
         ):
             raise ValueError("invalid revoked mirror IDs")
+        presence_enabled = d.get("presence_enabled", False)
+        auto_connect_enabled = d.get("auto_connect_enabled", False)
+        if type(presence_enabled) is not bool:
+            raise ValueError("invalid presence setting")
+        if type(auto_connect_enabled) is not bool:
+            raise ValueError("invalid auto-connect setting")
         device_id = d.get("device_id") or new_device_id()
         trusted_mirrors = [
             TrustedMirror.from_dict(mirror) for mirror in mirrors
@@ -317,6 +327,8 @@ class Settings:
             shared_settings=list(dict.fromkeys(shared_settings)),
             shared_state_version=shared_state_version,
             revoked_mirror_ids=list(dict.fromkeys(revoked_mirror_ids)),
+            presence_enabled=presence_enabled,
+            auto_connect_enabled=auto_connect_enabled,
         )
 
 
@@ -680,6 +692,11 @@ class Vault:
                 )
             ):
                 raise ValueError("invalid shared settings")
+            if (
+                k in {"presence_enabled", "auto_connect_enabled"}
+                and type(v) is not bool
+            ):
+                raise ValueError(f"invalid {k}")
             setattr(
                 self.settings,
                 k,

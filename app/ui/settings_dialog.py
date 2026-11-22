@@ -77,6 +77,22 @@ class SettingsDialog(QDialog):
         self.archive_check.setChecked(settings.archive_enabled)
         form.addRow("", self.archive_check)
 
+        self.presence_check = QCheckBox(
+            "Advertise that I'm available on the local network"
+        )
+        self.presence_check.setChecked(settings.presence_enabled)
+        form.addRow("", self.presence_check)
+
+        self.auto_connect_check = QCheckBox(
+            "Automatically connect to added peers when they appear"
+        )
+        self.auto_connect_check.setChecked(settings.auto_connect_enabled)
+        self.auto_connect_check.setToolTip(
+            "Only peers already in your contacts are eligible. Unknown peers "
+            "are never added automatically."
+        )
+        form.addRow("", self.auto_connect_check)
+
         layout.addLayout(form)
 
         # -- address --------------------------------------------------------
@@ -222,6 +238,10 @@ class SettingsDialog(QDialog):
             return
         self._settings.listen_port = int(port_text)
         self._settings.archive_enabled = self.archive_check.isChecked()
+        self._settings.presence_enabled = self.presence_check.isChecked()
+        self._settings.auto_connect_enabled = (
+            self.auto_connect_check.isChecked()
+        )
         self._settings.public_ip = self.public_ip_edit.text().strip()
         self._settings.lan_ip = self.lan_ip_edit.text().strip()
         self._settings.custom_url = self.custom_url_edit.text().strip()

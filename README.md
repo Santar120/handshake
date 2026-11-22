@@ -7,8 +7,8 @@
 Cross-platform, **GUI-only**, peer-to-peer encrypted chat for macOS, Linux,
 and Windows from a single codebase.
 
-**No central server. No cloud. No accounts. No discovery service. No
-telemetry.**
+**No central server. No cloud. No accounts. No centralized discovery service.
+No telemetry.**
 
 Two (or more) people each run the app, exchange their public identity keys
 out-of-band (paste or QR), add each other, and talk over a direct, fully
@@ -30,6 +30,9 @@ encrypted channel.
   history on disk.
 - Chat history is session-scoped and optionally written to a local
   **encrypted archive** so either side can pull it back after a restart.
+- Optional LAN presence can advertise availability; a separate setting can
+  auto-connect only to peers already added. Unknown peers still require
+  confirmation before they are added.
 
 ## Status
 

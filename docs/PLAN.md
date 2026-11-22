@@ -108,11 +108,13 @@ mirrored. Replace that with a first-run flow (decided with user,
       mirror-management subpage. Pending counts decrease as each mirror
       acknowledges durable receipt. Keep offline export/import under Backup
       or Restore.
-- [ ] **Presence and auto-connect**: advertise availability on the LAN
+- [x] **Presence and auto-connect**: advertise availability on the LAN
       only when enabled; auto-connect only to already-added peers when
       the separate auto-connect option is enabled. Show connected
       (green), recently seen but disconnected (red), and not recently
-      seen (gray). Keep manual connect/disconnect available.
+      seen (gray). Keep manual connect/disconnect available. Presence and
+      auto-connect are separate, device-local settings; manual discovery
+      remains available and does not add peers without confirmation.
 
 ## Phase 4 — Conflict rules
 

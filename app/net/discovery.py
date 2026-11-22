@@ -1,10 +1,9 @@
-"""LAN peer discovery: opt-in, time-limited UDP broadcast presence.
+"""LAN peer discovery and opt-in UDP broadcast presence.
 
-When enabled, this announces the local identity on the local network and
-listens for other Handshake instances doing the same. It is a *pre-connection*
-presence channel only — it does not open the encrypted data connection. When a
-new peer is seen, the UI can prompt the user to add it (dialing the port and
-address carried on the beacon).
+The service can listen without announcing. Announcing is separately enabled
+for manual discovery or opted-in local-network presence. Beacons are a
+pre-connection channel only; they do not open the encrypted data connection.
+Manual discovery can prompt the user to add a newly seen peer.
 
 No new dependencies: plain UDP broadcast driven by the asyncio loop.
 """
@@ -38,10 +37,10 @@ class Discovery:
     """Runs on the asyncio loop. Announces the local identity and listens for
     other Handshake instances on the LAN.
 
-    ``on_discovered(peer, source_ip, beacon)`` is invoked (on the loop thread)
-    once per newly seen peer. ``beacon`` is the raw beacon bytes, which the UI
-    can hand straight to ``add_peer`` (it is a parseable identity card). The
-    caller decides what to do with it (e.g. prompt to add).
+    ``on_peer_seen(peer, source_ip, beacon)`` is invoked for every valid
+    beacon. ``on_discovered(peer, source_ip, beacon)`` is invoked once per
+    peer until ``reset_seen``; its raw beacon is a parseable identity card the
+    UI can hand to ``add_peer`` after user confirmation.
     """
 
     def __init__(
@@ -53,9 +52,12 @@ class Discovery:
         channel_port: int | None = None,
         broadcast_addr: str = DEFAULT_BROADCAST_ADDR,
         announce_interval: float = DEFAULT_ANNOUNCE_INTERVAL,
+        on_peer_seen: Callable[[PeerIdentity, str, bytes], None] | None = None,
+        announce_enabled: bool = True,
     ) -> None:
         self._identity = identity
         self._on_discovered = on_discovered
+        self._on_peer_seen = on_peer_seen
         self._advertised_port = int(advertised_port)
         self._advertised_address = advertised_address
         # ``channel_port=None`` (the default) uses the shared port range so
@@ -66,10 +68,12 @@ class Discovery:
         )
         self._broadcast_addr = broadcast_addr
         self._announce_interval = announce_interval
+        self._announce_enabled = announce_enabled
 
         self._sock: socket.socket | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task] = []
+        self._announce_task: asyncio.Task | None = None
         self._seen: dict[str, PeerIdentity] = {}
         self._beacon: bytes = b""
         self._own_fp = identity.fingerprint_display
@@ -120,11 +124,32 @@ class Discovery:
             ) from last_err
         self._sock = sock
 
-        self._tasks = [
-            asyncio.create_task(self._announce_loop()),
-            asyncio.create_task(self._receive_loop()),
-        ]
+        self._tasks = [asyncio.create_task(self._receive_loop())]
+        if self._announce_enabled:
+            self._start_announcing()
         log.info("discovery started on port %s", self.port)
+
+    async def set_announcing(self, enabled: bool) -> None:
+        self._announce_enabled = bool(enabled)
+        if self._sock is None:
+            return
+        if self._announce_enabled:
+            self._start_announcing()
+        elif self._announce_task is not None:
+            task = self._announce_task
+            self._announce_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._tasks.remove(task)
+
+    async def reset_seen(self) -> None:
+        self._seen.clear()
+
+    def _start_announcing(self) -> None:
+        if self._announce_task is None:
+            task = asyncio.create_task(self._announce_loop())
+            self._announce_task = task
+            self._tasks.append(task)
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -132,6 +157,7 @@ class Discovery:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
+        self._announce_task = None
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -182,9 +208,10 @@ class Discovery:
                 return
             if peer.fingerprint_display == self._own_fp:
                 return  # our own echo
-            if peer.fingerprint_display in self._seen:
-                return  # already reported this session
-            self._seen[peer.fingerprint_display] = peer
-            self._on_discovered(peer, source_ip, data)
+            if self._on_peer_seen is not None:
+                self._on_peer_seen(peer, source_ip, data)
+            if peer.fingerprint_display not in self._seen:
+                self._seen[peer.fingerprint_display] = peer
+                self._on_discovered(peer, source_ip, data)
         except Exception as exc:
             log.debug("discovery: bad beacon from %s: %s", source_ip, exc)

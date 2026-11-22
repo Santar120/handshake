@@ -164,6 +164,10 @@ def test_first_run_mirror_authenticates_and_imports_bundle(
         tmp_path / "primary-vault.json", primary_identity, None
     )
     primary_vault.settings.mirror_pairing_key = pairing_key
+    primary_vault.update_settings(
+        presence_enabled=True,
+        auto_connect_enabled=True,
+    )
     primary_device_id = primary_vault.settings.device_id
     primary = AppCore()
     primary.start()
@@ -230,6 +234,8 @@ def test_first_run_mirror_authenticates_and_imports_bundle(
         assert receiver.identity.alias == "Primary"
         assert receiver.vault.settings.listen_port == target_port
         assert receiver.vault.settings.mirror_pairing_key is None
+        assert receiver.vault.settings.presence_enabled is False
+        assert receiver.vault.settings.auto_connect_enabled is False
         assert receiver.vault.settings.device_id == receiver_device_id
         assert any(
             mirror.device_id == primary_device_id
