@@ -799,6 +799,35 @@ class AppCore(QObject):
                 self._queue_message_sync(fingerprint_display, env)
         return env
 
+    def send_screen_share_config(
+        self, fingerprint_display: str, enabled: bool, frame_rate: str, bitrate_tier: str
+    ) -> Envelope | None:
+        """Send a screen share configuration message."""
+        conn = self._connection_for(fingerprint_display)
+        if conn is None:
+            self.error.emit("not connected to that peer")
+            return None
+        assert self.identity is not None
+        env = Envelope.screen_share_config(
+            self.identity.fingerprint_display, 0, enabled, frame_rate, bitrate_tier
+        )
+        # seq is assigned by the connection
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception as exc:
+            self.error.emit(f"send failed: {exc}")
+            return None
+        # Archive our own message too (the sender never receives it back),
+        # so the conversation restores with the correct sides on resume.
+        if self.archive is not None and self.vault is not None:
+            if self.should_archive_chat(fingerprint_display):
+                is_new = self.archive.append(fingerprint_display, env.__dict__)
+            else:
+                is_new = self.archive.mark_sync_seen(env.id)
+            if is_new:
+                self._queue_message_sync(fingerprint_display, env)
+        return env
+
     async def _send_envelope(self, conn, env: Envelope) -> None:
         await conn.send_envelope(env)
 

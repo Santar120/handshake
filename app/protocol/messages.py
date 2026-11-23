@@ -45,6 +45,11 @@ CTL_MEDIA_OFFER = "media_offer"
 CTL_MEDIA_ANSWER = "media_answer"
 CTL_MEDIA_REJECT = "media_reject"
 
+# Screen share subtypes
+CTL_SCREEN_SHARE_CONFIG = "screen_share_config"
+CTL_SCREEN_SHARE_START = "screen_share_start"
+CTL_SCREEN_SHARE_STOP = "screen_share_stop"
+
 
 def new_message_id() -> str:
     """Globally unique message id (128 random bits, base64url).
@@ -151,4 +156,41 @@ class Envelope:
             seq=seq,
             ts=time.time(),
             payload={"type": "reject", "reason": reason},
+        )
+
+    @classmethod
+    def screen_share_config(
+        cls, sender: str, seq: int, enabled: bool, frame_rate: str, bitrate_tier: str
+    ) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={
+                "type": "screen_share_config",
+                "enabled": enabled,
+                "frame_rate": frame_rate,
+                "bitrate_tier": bitrate_tier,
+            },
+        )
+
+    @classmethod
+    def screen_share_start(cls, sender: str, seq: int) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"type": "screen_share_start"},
+        )
+
+    @classmethod
+    def screen_share_stop(cls, sender: str, seq: int) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"type": "screen_share_stop"},
         )

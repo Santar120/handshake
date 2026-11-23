@@ -121,6 +121,13 @@ class ChatView(QWidget):
             "Video calling is not available yet."
         )
         self._video_call_btn.hide()
+        self._screen_share_btn = QPushButton("Screen share")
+        self._screen_share_btn.setEnabled(False)
+        self._screen_share_btn.setToolTip(
+            "Screen sharing is not available yet."
+        )
+        self._screen_share_btn.hide()
+        self._screen_share_btn.clicked.connect(self._send_screen_share_config)
         hlayout.addWidget(self._title)
         hlayout.addStretch(1)
         hlayout.addWidget(self._status_pill)
@@ -128,6 +135,7 @@ class ChatView(QWidget):
         hlayout.addWidget(self._disconnect_btn)
         hlayout.addWidget(self._voice_call_btn)
         hlayout.addWidget(self._video_call_btn)
+        hlayout.addWidget(self._screen_share_btn)
         root.addWidget(header)
 
         # -- messages -------------------------------------------------------
@@ -207,10 +215,12 @@ class ChatView(QWidget):
         if self._peer_fp is None:
             self._voice_call_btn.hide()
             self._video_call_btn.hide()
+            self._screen_share_btn.hide()
             return
         connected = self._core.is_connected(self._peer_fp)
         self._voice_call_btn.setVisible(connected)
         self._video_call_btn.setVisible(connected)
+        self._screen_share_btn.setVisible(connected)
         if connected:
             self._status_pill.setText("connected")
             self._status_pill.setObjectName("pill_ok")
@@ -346,6 +356,23 @@ class ChatView(QWidget):
             # The sender never receives its own message back, so echo it
             # locally (it is styled as "mine" by _add_bubble).
             self._add_bubble(env)
+
+    def _send_screen_share_config(self) -> None:
+        """Show screen share configuration dialog."""
+        if self._peer_fp is None:
+            return
+        # Create and show the screen share config dialog
+        dialog = ScreenShareConfigDialog(self)
+        if dialog.exec() == QDialog.Accepted:
+            config = dialog.get_config()
+            env = self._core.send_screen_share_config(
+                self._peer_fp,
+                config["enabled"],
+                config["frame_rate"],
+                config["bitrate_tier"],
+            )
+            if env is not None:
+                self._add_bubble(env)
 
     def _select_file(self) -> None:
         if self._peer_fp is None:
