@@ -34,3 +34,7 @@ def vault_path() -> Path:
 
 def archive_dir() -> Path:
     return config_dir() / "archive"
+
+
+def partition_dir() -> Path:
+    return config_dir() / "partitions"

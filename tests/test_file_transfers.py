@@ -13,7 +13,9 @@ from app.core.vault import Vault
 from app.protocol.messages import (
     CTL_FILE_CHUNK,
     CTL_FILE_COMPLETE,
+    CTL_FILE_ERROR,
     CTL_FILE_OFFER,
+    CTL_FILE_RESUME,
     Envelope,
 )
 
@@ -89,6 +91,105 @@ def test_direct_file_offer_accept_and_integrity_checked_download(qapp, tmp_path)
     ]
     assert destination.read_bytes() == data
     assert not list(destination_dir.glob("*.part"))
+
+
+def test_paused_file_offer_retries_when_peer_reconnects(qapp, tmp_path):
+    core, connection = _core(tmp_path)
+    source = tmp_path / "retry.bin"
+    source.write_bytes(b"retry")
+    core._outgoing_files[TRANSFER_ID] = {
+        "peer": PEER_FP,
+        "path": source,
+        "name": source.name,
+        "size": source.stat().st_size,
+        "status": "paused",
+    }
+
+    async def reconnect():
+        core._loop = asyncio.get_running_loop()
+        core._on_state(PEER_FP, "connected")
+        await asyncio.sleep(0)
+
+    asyncio.run(reconnect())
+
+    assert len(connection.sent) == 1
+    assert connection.sent[0].payload["subtype"] == CTL_FILE_OFFER
+    assert connection.sent[0].payload["transfer_id"] == TRANSFER_ID
+    assert core._outgoing_files[TRANSFER_ID]["status"] == "active"
+
+
+def test_cancel_outgoing_transfer_notifies_peer_and_clears_state(
+    qapp, tmp_path
+):
+    core, connection = _core(tmp_path)
+    core._outgoing_files[TRANSFER_ID] = {
+        "peer": PEER_FP,
+        "path": tmp_path / "source.bin",
+        "name": "source.bin",
+        "size": 1,
+        "status": "active",
+    }
+
+    core.cancel_file_transfer(PEER_FP, TRANSFER_ID)
+
+    assert TRANSFER_ID not in core._outgoing_files
+    assert connection.sent[-1].payload == {
+        "subtype": CTL_FILE_ERROR,
+        "transfer_id": TRANSFER_ID,
+        "reason": "Transfer canceled by sender",
+    }
+
+
+def test_interrupted_transfer_resumes_from_received_chunk(qapp, tmp_path):
+    sender, _first_connection = _core(tmp_path / "sender")
+    receiver, receiver_connection = _core(tmp_path / "receiver")
+    source = tmp_path / "resume.bin"
+    data = b"r" * (64 * 1024 + 3)
+    source.write_bytes(data)
+    destination_dir = tmp_path / "downloads"
+    destination_dir.mkdir()
+    destination = destination_dir / source.name
+
+    transfer_id = sender.send_file(PEER_FP, source)
+    first_offer = next(
+        conn.sent[0]
+        for conn in [sender._connection_for(PEER_FP)]
+        if conn.sent
+    )
+    receiver._handle_file_control(PEER_FP, first_offer)
+    receiver.accept_file(PEER_FP, transfer_id, destination)
+    receiver._handle_file_control(
+        PEER_FP,
+        Envelope.control(
+            PEER_FP,
+            1,
+            CTL_FILE_CHUNK,
+            transfer_id=transfer_id,
+            index=0,
+            data=b64_encode(data[: 64 * 1024]),
+        ),
+    )
+    receiver._on_closed(PEER_FP, "connection lost")
+    sender._on_closed(PEER_FP, "connection lost")
+    assert receiver._incoming_files[transfer_id]["paused"] is True
+
+    retry_connection = _FakeConnection()
+    sender._connection_for = lambda _fp: retry_connection  # type: ignore[method-assign]
+    asyncio.run(sender._retry_paused_file_offers(PEER_FP))
+    retry_offer = retry_connection.sent[-1]
+    receiver._handle_file_control(PEER_FP, retry_offer)
+    resume = receiver_connection.sent[-1]
+    assert resume.payload["subtype"] == CTL_FILE_RESUME
+    assert resume.payload["next_index"] == 1
+
+    async def send_remaining():
+        sender._handle_file_control(PEER_FP, resume)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(send_remaining())
+    for envelope in retry_connection.sent[1:]:
+        receiver._handle_file_control(PEER_FP, envelope)
+    assert destination.read_bytes() == data
 
 
 def test_invalid_file_name_is_not_offered(qapp, tmp_path):

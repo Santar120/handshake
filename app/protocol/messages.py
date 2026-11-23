@@ -34,6 +34,11 @@ CTL_FILE_REJECT = "file_reject"
 CTL_FILE_CHUNK = "file_chunk"
 CTL_FILE_COMPLETE = "file_complete"
 CTL_FILE_ERROR = "file_error"
+CTL_FILE_RESUME = "file_resume"
+CTL_PARTITION_LIST_REQUEST = "partition_list_request"
+CTL_PARTITION_LIST = "partition_list"
+CTL_PARTITION_FETCH = "partition_fetch"
+CTL_PARTITION_FETCH_ERROR = "partition_fetch_error"
 
 
 def new_message_id() -> str:

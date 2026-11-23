@@ -181,6 +181,33 @@ def test_per_chat_archive_setting_round_trips_and_validates(tmp_path: Path):
         )
 
 
+def test_per_chat_partition_settings_round_trip_and_validate():
+    peer = _peer()
+    settings = Settings(
+        chat_partition_settings={
+            peer.fingerprint_display: {
+                "enabled": True,
+                "quota_bytes": 5 * 1024**3,
+                "retention_days": None,
+            }
+        }
+    )
+    reopened = Settings.from_dict(settings.to_dict())
+    assert reopened.chat_partition_settings == settings.chat_partition_settings
+    with pytest.raises(ValueError, match="partition quota"):
+        Settings.from_dict(
+            {
+                "chat_partition_settings": {
+                    peer.fingerprint_display: {
+                        "enabled": True,
+                        "quota_bytes": -1,
+                        "retention_days": None,
+                    }
+                }
+            }
+        )
+
+
 def test_shared_settings_and_primary_device_persist(tmp_path: Path):
     path = tmp_path / "vault.json"
     vault = Vault.create(path, new_identity("Alice"), None)

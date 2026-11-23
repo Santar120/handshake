@@ -32,6 +32,7 @@ from ..core.crypto import (
     fingerprint_parse,
 )
 from ..core.identity import Identity, PeerIdentity, new_identity, parse_card
+from ..core.partition import PartitionEntry, PartitionStore
 from ..core.paths import archive_dir, vault_path
 from ..core.vault import (
     DEFAULT_LISTEN_PORT,
@@ -58,6 +59,11 @@ from ..protocol.messages import (
     CTL_FILE_ERROR,
     CTL_FILE_OFFER,
     CTL_FILE_REJECT,
+    CTL_FILE_RESUME,
+    CTL_PARTITION_LIST,
+    CTL_PARTITION_LIST_REQUEST,
+    CTL_PARTITION_FETCH,
+    CTL_PARTITION_FETCH_ERROR,
     TYPE_CONTROL,
     TYPE_SYNC_STATE,
     TYPE_TEXT,
@@ -130,6 +136,7 @@ class AppCore(QObject):
     mirror_requested = Signal(str)
     file_offer_received = Signal(str, object)
     file_transfer_updated = Signal(str, str, str)
+    partition_listing_received = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -139,6 +146,7 @@ class AppCore(QObject):
 
         self.vault: Vault | None = None
         self.archive: Archive | None = None
+        self.partition_store: PartitionStore | None = None
         self.listener: Listener | None = None
         self.dialer: Dialer | None = None
         self.discovery: Discovery | None = None
@@ -247,6 +255,9 @@ class AppCore(QObject):
             await self.discovery.stop()
             self.discovery = None
             self.discovery_stopped.emit()
+        for transfer_id in list(self._incoming_files):
+            self._discard_incoming_file(transfer_id)
+        self._outgoing_files.clear()
 
     # -- onboarding / vault ------------------------------------------------
 
@@ -356,6 +367,7 @@ class AppCore(QObject):
         self._auto_connect_attempted_at.clear()
         self._auto_connect_suppressed.clear()
         self.archive = Archive(vault._key)
+        self.partition_store = PartitionStore(vault._key)
         self.dialer = Dialer(
             vault.identity,
             on_message=self._on_message,
@@ -852,6 +864,305 @@ class AppCore(QObject):
         chat_settings[fingerprint_display] = enabled
         self.vault.update_settings(chat_archive_enabled=chat_settings)
 
+    def chat_partition_settings(self, fingerprint_display: str) -> dict:
+        if self.vault is None:
+            raise RuntimeError("no identity is loaded")
+        return dict(
+            self.vault.settings.chat_partition_settings.get(
+                fingerprint_display,
+                {
+                    "enabled": False,
+                    "quota_bytes": 5 * 1024**3,
+                    "retention_days": None,
+                },
+            )
+        )
+
+    def set_chat_partition_settings(
+        self,
+        fingerprint_display: str,
+        enabled: bool,
+        quota_bytes: int,
+        retention_days: int | None,
+    ) -> None:
+        if self.vault is None:
+            raise RuntimeError("no identity is loaded")
+        if not any(
+            peer.fingerprint_display == fingerprint_display
+            for peer in self.vault.peers
+        ):
+            raise ValueError("unknown peer")
+        preferences = dict(self.vault.settings.chat_partition_settings)
+        preferences[fingerprint_display] = {
+            "enabled": enabled,
+            "quota_bytes": quota_bytes,
+            "retention_days": retention_days,
+        }
+        self.vault.update_settings(chat_partition_settings=preferences)
+
+    def _require_partition(self, fingerprint_display: str) -> PartitionStore:
+        if self.vault is None or self.partition_store is None:
+            raise RuntimeError("no identity is loaded")
+        if not self.chat_partition_settings(fingerprint_display)["enabled"]:
+            raise ValueError("Partition storage is not enabled for this chat")
+        return self.partition_store
+
+    def partition_files(self, fingerprint_display: str) -> list[PartitionEntry]:
+        store = self._require_partition(fingerprint_display)
+        preferences = self.chat_partition_settings(fingerprint_display)
+        return store.list_files(
+            fingerprint_display, preferences["retention_days"]
+        )
+
+    def add_partition_file(
+        self,
+        fingerprint_display: str,
+        source: str | Path,
+        evict_ids: set[str] | None = None,
+    ) -> PartitionEntry:
+        store = self._require_partition(fingerprint_display)
+        preferences = self.chat_partition_settings(fingerprint_display)
+        return store.add_file(
+            fingerprint_display,
+            source,
+            preferences["quota_bytes"],
+            evict_ids=evict_ids or set(),
+            retention_days=preferences["retention_days"],
+        )
+
+    def read_partition_file(
+        self, fingerprint_display: str, file_id: str
+    ) -> bytes:
+        return self._require_partition(fingerprint_display).read_file(
+            fingerprint_display, file_id
+        )
+
+    def remove_partition_file(
+        self, fingerprint_display: str, file_id: str
+    ) -> None:
+        self._require_partition(fingerprint_display).remove_file(
+            fingerprint_display, file_id
+        )
+
+    def request_partition_listing(self, fingerprint_display: str) -> None:
+        self._require_partition(fingerprint_display)
+        if self._connection_for(fingerprint_display) is None:
+            raise ConnectionError("connect to the peer before browsing Partition")
+        self._run(
+            self._send_transfer_control(
+                fingerprint_display, CTL_PARTITION_LIST_REQUEST
+            )
+        )
+
+    def request_partition_file(
+        self, fingerprint_display: str, file_id: str
+    ) -> None:
+        self._require_partition(fingerprint_display)
+        if not self._valid_partition_file_id(file_id):
+            raise ValueError("invalid Partition file ID")
+        if self._connection_for(fingerprint_display) is None:
+            raise ConnectionError("connect to the peer before retrieving a file")
+        self._run(
+            self._send_transfer_control(
+                fingerprint_display,
+                CTL_PARTITION_FETCH,
+                file_id=file_id,
+            )
+        )
+
+    def _handle_partition_control(
+        self, fingerprint_display: str, env: Envelope
+    ) -> None:
+        payload = env.payload
+        if not isinstance(payload, dict):
+            self.error.emit("received an invalid Partition message")
+            return
+        subtype = payload.get("subtype")
+        if subtype == CTL_PARTITION_FETCH_ERROR:
+            reason = payload.get("reason")
+            if not isinstance(reason, str):
+                reason = "peer rejected the request"
+            self.error.emit(
+                f"Partition retrieval failed: {reason[:256]}"
+            )
+            return
+        if subtype == CTL_PARTITION_FETCH:
+            file_id = payload.get("file_id")
+            if not self._valid_partition_file_id(file_id):
+                self.error.emit("received an invalid Partition file request")
+                return
+            if not self.chat_partition_settings(fingerprint_display)["enabled"]:
+                self._schedule_transfer_control(
+                    fingerprint_display,
+                    CTL_PARTITION_FETCH_ERROR,
+                    reason="Partition storage is disabled",
+                )
+                return
+            asyncio.create_task(
+                self._offer_partition_file(fingerprint_display, file_id)
+            )
+            return
+        if subtype == CTL_PARTITION_LIST_REQUEST:
+            if not self.chat_partition_settings(fingerprint_display)["enabled"]:
+                response = []
+                enabled = False
+            else:
+                try:
+                    files = self.partition_files(fingerprint_display)
+                except Exception as exc:
+                    self.error.emit(f"could not read local Partition: {exc}")
+                    return
+                response = [
+                    {
+                        "file_id": entry.file_id,
+                        "name": entry.name,
+                        "size": entry.size,
+                        "sha256": entry.sha256,
+                        "added_at": entry.added_at,
+                    }
+                    for entry in files[:200]
+                ]
+                enabled = True
+            asyncio.create_task(
+                self._send_transfer_control(
+                    fingerprint_display,
+                    CTL_PARTITION_LIST,
+                    enabled=enabled,
+                    files=response,
+                )
+            )
+            return
+        if subtype != CTL_PARTITION_LIST:
+            self.error.emit("received an unknown Partition message")
+            return
+        if not self.chat_partition_settings(fingerprint_display)["enabled"]:
+            self.error.emit("peer listed Partition while local opt-in is disabled")
+            return
+        enabled, files = payload.get("enabled"), payload.get("files")
+        if type(enabled) is not bool or not isinstance(files, list) or len(files) > 200:
+            self.error.emit("received an invalid Partition listing")
+            return
+        valid_files = []
+        seen_ids: set[str] = set()
+        for item in files:
+            if not isinstance(item, dict):
+                self.error.emit("received an invalid Partition file entry")
+                return
+            file_id = item.get("file_id")
+            name, size, digest, added_at = (
+                item.get("name"),
+                item.get("size"),
+                item.get("sha256"),
+                item.get("added_at"),
+            )
+            if (
+                not isinstance(file_id, str)
+                or len(file_id) != 32
+                or any(c not in "0123456789abcdef" for c in file_id)
+                or file_id in seen_ids
+                or not isinstance(name, str)
+                or not name
+                or len(name) > 255
+                or Path(name).name != name
+                or "/" in name
+                or "\\" in name
+                or any(ord(character) < 32 for character in name)
+                or type(size) is not int
+                or not 0 <= size <= MAX_DIRECT_FILE_BYTES
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or isinstance(added_at, bool)
+                or not isinstance(added_at, (int, float))
+                or not math.isfinite(added_at)
+            ):
+                self.error.emit("received an invalid Partition file entry")
+                return
+            valid_files.append(
+                {
+                    "file_id": file_id,
+                    "name": name,
+                    "size": size,
+                    "sha256": digest,
+                    "added_at": float(added_at),
+                }
+            )
+            seen_ids.add(file_id)
+        if not enabled and valid_files:
+            self.error.emit("disabled Partition listing included files")
+            return
+        self.partition_listing_received.emit(
+            fingerprint_display,
+            {"enabled": enabled, "files": valid_files},
+        )
+
+    async def _offer_partition_file(
+        self, fingerprint_display: str, file_id: str
+    ) -> None:
+        transfer_id: str | None = None
+        try:
+            if len(self._outgoing_files) >= MAX_PENDING_FILE_OFFERS:
+                raise RuntimeError("too many pending file transfers")
+            if any(
+                transfer.get("data") is not None
+                for transfer in self._outgoing_files.values()
+            ):
+                raise RuntimeError("another Partition retrieval is in progress")
+            data = self.read_partition_file(fingerprint_display, file_id)
+            entry = next(
+                (
+                    item
+                    for item in self.partition_files(fingerprint_display)
+                    if item.file_id == file_id
+                ),
+                None,
+            )
+            if entry is None:
+                raise FileNotFoundError("file is no longer in the Partition")
+            if len(data) > MAX_DIRECT_FILE_BYTES:
+                raise ValueError("file exceeds the direct transfer limit")
+            transfer_id = secrets.token_urlsafe(16)
+            self._outgoing_files[transfer_id] = {
+                "peer": fingerprint_display,
+                "name": entry.name,
+                "size": len(data),
+                "data": data,
+            }
+            await self._send_transfer_control(
+                fingerprint_display,
+                CTL_FILE_OFFER,
+                transfer_id=transfer_id,
+                name=entry.name,
+                size=len(data),
+            )
+            self.file_transfer_updated.emit(
+                fingerprint_display,
+                transfer_id,
+                f"Partition offer sent: {entry.name}",
+            )
+        except Exception as exc:
+            if transfer_id is not None:
+                self._outgoing_files.pop(transfer_id, None)
+            self.error.emit(f"could not offer Partition file: {exc}")
+            try:
+                await self._send_transfer_control(
+                    fingerprint_display,
+                    CTL_PARTITION_FETCH_ERROR,
+                    reason=str(exc)[:256],
+                )
+            except Exception as send_error:
+                self.error.emit(
+                    f"could not report Partition retrieval failure: {send_error}"
+                )
+
+    @staticmethod
+    def _valid_partition_file_id(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 32
+            and all(character in "0123456789abcdef" for character in value)
+        )
+
     def send_file(self, fingerprint_display: str, file_path: str | Path) -> str:
         path = Path(file_path)
         if not path.is_file():
@@ -872,6 +1183,7 @@ class AppCore(QObject):
             "path": path,
             "name": path.name,
             "size": size,
+            "status": "active",
         }
         try:
             self._run(
@@ -910,6 +1222,7 @@ class AppCore(QObject):
             "digest": hashlib.sha256(),
             "next_index": 0,
             "received": 0,
+            "paused": False,
         }
         try:
             self._run(
@@ -938,6 +1251,44 @@ class AppCore(QObject):
                 transfer_id=transfer_id,
             )
         )
+
+    def cancel_file_transfer(
+        self, fingerprint_display: str, transfer_id: str
+    ) -> None:
+        outgoing = self._outgoing_files.get(transfer_id)
+        if outgoing is not None and outgoing["peer"] == fingerprint_display:
+            self._outgoing_files.pop(transfer_id, None)
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="Transfer canceled by sender",
+            )
+            self.file_transfer_updated.emit(
+                fingerprint_display, transfer_id, "Canceled"
+            )
+            return
+        offer = self._incoming_file_offers.get(transfer_id)
+        if offer is not None and offer["peer"] == fingerprint_display:
+            self.reject_file(fingerprint_display, transfer_id)
+            self.file_transfer_updated.emit(
+                fingerprint_display, transfer_id, "Declined"
+            )
+            return
+        incoming = self._incoming_files.get(transfer_id)
+        if incoming is not None and incoming["peer"] == fingerprint_display:
+            self._discard_incoming_file(transfer_id)
+            self._schedule_transfer_control(
+                fingerprint_display,
+                CTL_FILE_ERROR,
+                transfer_id=transfer_id,
+                reason="Transfer canceled by recipient",
+            )
+            self.file_transfer_updated.emit(
+                fingerprint_display, transfer_id, "Canceled"
+            )
+            return
+        raise ValueError("transfer is no longer active")
 
     async def _send_transfer_control(
         self, fingerprint_display: str, subtype: str, **payload: Any
@@ -979,20 +1330,57 @@ class AppCore(QObject):
                 or Path(name).name != name
                 or type(size) is not int
                 or not 0 <= size <= MAX_DIRECT_FILE_BYTES
-                or transfer_id in self._incoming_file_offers
-                or transfer_id in self._incoming_files
             ):
                 self.error.emit("received an invalid file offer")
                 return
-            if len(self._incoming_file_offers) >= MAX_PENDING_FILE_OFFERS:
-                self.error.emit("too many pending file offers")
-                asyncio.create_task(
-                    self._send_transfer_control(
+            incoming = self._incoming_files.get(transfer_id)
+            if incoming is not None:
+                if (
+                    incoming["peer"] != fingerprint_display
+                    or not incoming.get("paused")
+                    or incoming["name"] != name
+                    or incoming["size"] != size
+                ):
+                    self.error.emit("received a conflicting file offer")
+                    return
+                try:
+                    incoming["stream"] = incoming["temp_path"].open("ab")
+                    incoming["paused"] = False
+                except OSError as exc:
+                    self._discard_incoming_file(transfer_id)
+                    self.error.emit(f"could not resume received file: {exc}")
+                    self._schedule_transfer_control(
                         fingerprint_display,
-                        CTL_FILE_REJECT,
+                        CTL_FILE_ERROR,
                         transfer_id=transfer_id,
+                        reason="could not resume destination",
                     )
+                    return
+                self._schedule_transfer_control(
+                    fingerprint_display,
+                    CTL_FILE_RESUME,
+                    transfer_id=transfer_id,
+                    next_index=incoming["next_index"],
                 )
+                self.file_transfer_updated.emit(
+                    fingerprint_display, transfer_id, "Resuming transfer"
+                )
+                return
+            if (
+                transfer_id in self._incoming_file_offers
+                or len(self._incoming_file_offers) >= MAX_PENDING_FILE_OFFERS
+            ):
+                if len(self._incoming_file_offers) >= MAX_PENDING_FILE_OFFERS:
+                    self.error.emit("too many pending file offers")
+                    asyncio.create_task(
+                        self._send_transfer_control(
+                            fingerprint_display,
+                            CTL_FILE_REJECT,
+                            transfer_id=transfer_id,
+                        )
+                    )
+                else:
+                    self.error.emit("duplicate file offer")
                 return
             offer = {
                 "peer": fingerprint_display,
@@ -1005,11 +1393,28 @@ class AppCore(QObject):
                 "name": name,
                 "size": size,
             })
+            self.file_transfer_updated.emit(
+                fingerprint_display, transfer_id, f"Incoming offer: {name}"
+            )
         elif subtype == CTL_FILE_ACCEPT:
             transfer = self._outgoing_files.get(transfer_id)
             if transfer is None or transfer["peer"] != fingerprint_display:
                 return
             asyncio.create_task(self._send_file_contents(transfer_id))
+        elif subtype == CTL_FILE_RESUME:
+            transfer = self._outgoing_files.get(transfer_id)
+            next_index = payload.get("next_index")
+            if transfer is None or transfer["peer"] != fingerprint_display:
+                return
+            chunk_count = (
+                transfer["size"] + FILE_CHUNK_BYTES - 1
+            ) // FILE_CHUNK_BYTES
+            if type(next_index) is not int or not 0 <= next_index <= chunk_count:
+                self.error.emit("received an invalid file resume offset")
+                return
+            asyncio.create_task(
+                self._send_file_contents(transfer_id, next_index)
+            )
         elif subtype == CTL_FILE_REJECT:
             transfer = self._outgoing_files.get(transfer_id)
             if transfer is not None and transfer["peer"] == fingerprint_display:
@@ -1040,36 +1445,84 @@ class AppCore(QObject):
                     transfer_id,
                     str(payload.get("reason", "Transfer failed"))[:256],
                 )
+            elif transfer_id in self._incoming_files:
+                incoming = self._incoming_files[transfer_id]
+                if incoming["peer"] == fingerprint_display:
+                    self._discard_incoming_file(transfer_id)
+                    self.file_transfer_updated.emit(
+                        fingerprint_display,
+                        transfer_id,
+                        str(payload.get("reason", "Transfer failed"))[:256],
+                    )
+            elif transfer_id in self._incoming_file_offers:
+                offer = self._incoming_file_offers.get(transfer_id)
+                if offer is not None and offer["peer"] == fingerprint_display:
+                    self._incoming_file_offers.pop(transfer_id, None)
+                    self.file_transfer_updated.emit(
+                        fingerprint_display,
+                        transfer_id,
+                        str(payload.get("reason", "Transfer failed"))[:256],
+                    )
 
-    async def _send_file_contents(self, transfer_id: str) -> None:
+    async def _send_file_contents(
+        self, transfer_id: str, start_index: int = 0
+    ) -> None:
         transfer = self._outgoing_files.get(transfer_id)
         if transfer is None:
             return
-        path: Path = transfer["path"]
         connection = self._connection_for(transfer["peer"])
         if connection is None:
-            self._outgoing_files.pop(transfer_id, None)
+            transfer["status"] = "paused"
+            self.file_transfer_updated.emit(
+                transfer["peer"], transfer_id, "Paused; reconnect to retry"
+            )
             return
         digest = hashlib.sha256()
-        sent = 0
+        sent = min(start_index * FILE_CHUNK_BYTES, transfer["size"])
         try:
-            with path.open("rb") as source:
-                index = 0
-                while chunk := source.read(FILE_CHUNK_BYTES):
-                    digest.update(chunk)
-                    sent += len(chunk)
-                    if sent > transfer["size"]:
+            if sent:
+                data = transfer.get("data")
+                if isinstance(data, bytes):
+                    digest.update(data[:sent])
+                else:
+                    with Path(transfer["path"]).open("rb") as prefix_source:
+                        prefix = prefix_source.read(sent)
+                    if len(prefix) != sent:
                         raise ValueError("file changed while it was being sent")
-                    envelope = Envelope.control(
-                        self.identity.fingerprint_display,
-                        0,
-                        CTL_FILE_CHUNK,
-                        transfer_id=transfer_id,
-                        index=index,
-                        data=b64_encode(chunk),
+                    digest.update(prefix)
+            async def send_chunk(chunk: bytes, index: int) -> None:
+                nonlocal sent
+                digest.update(chunk)
+                sent += len(chunk)
+                if sent > transfer["size"]:
+                    raise ValueError("file changed while it was being sent")
+                envelope = Envelope.control(
+                    self.identity.fingerprint_display,
+                    0,
+                    CTL_FILE_CHUNK,
+                    transfer_id=transfer_id,
+                    index=index,
+                    data=b64_encode(chunk),
+                )
+                await connection.send_envelope(envelope)
+
+            data = transfer.get("data")
+            if isinstance(data, bytes):
+                for index, offset in enumerate(
+                    range(sent, len(data), FILE_CHUNK_BYTES),
+                    start=start_index,
+                ):
+                    await send_chunk(
+                        data[offset : offset + FILE_CHUNK_BYTES], index
                     )
-                    await connection.send_envelope(envelope)
-                    index += 1
+            else:
+                path: Path = transfer["path"]
+                with path.open("rb") as source:
+                    source.seek(sent)
+                    index = start_index
+                    while chunk := source.read(FILE_CHUNK_BYTES):
+                        await send_chunk(chunk, index)
+                        index += 1
             if sent != transfer["size"]:
                 raise ValueError("file changed while it was being sent")
             await connection.send_envelope(
@@ -1086,11 +1539,21 @@ class AppCore(QObject):
                 transfer["peer"], transfer_id, "Awaiting verification"
             )
         except Exception as exc:
-            self._outgoing_files.pop(transfer_id, None)
             self.error.emit(f"file transfer failed: {exc}")
-            self.file_transfer_updated.emit(
-                transfer["peer"], transfer_id, "Transfer failed"
-            )
+            current_connection = self._connection_for(transfer["peer"])
+            if (
+                current_connection is None
+                or current_connection.state != ConnState.CONNECTED
+            ):
+                transfer["status"] = "paused"
+                self.file_transfer_updated.emit(
+                    transfer["peer"], transfer_id, "Paused; reconnect to retry"
+                )
+            else:
+                self._outgoing_files.pop(transfer_id, None)
+                self.file_transfer_updated.emit(
+                    transfer["peer"], transfer_id, "Transfer failed"
+                )
         except asyncio.CancelledError:
             self._outgoing_files.pop(transfer_id, None)
             raise
@@ -1099,7 +1562,12 @@ class AppCore(QObject):
         self, fingerprint_display: str, transfer_id: str, payload: dict[str, Any]
     ) -> None:
         transfer = self._incoming_files.get(transfer_id)
-        if transfer is None or transfer["peer"] != fingerprint_display:
+        if (
+            transfer is None
+            or transfer["peer"] != fingerprint_display
+            or transfer.get("paused")
+            or transfer["stream"] is None
+        ):
             return
         index, encoded = payload.get("index"), payload.get("data")
         max_encoded = ((FILE_CHUNK_BYTES + 2) // 3) * 4
@@ -1228,7 +1696,9 @@ class AppCore(QObject):
         transfer = self._incoming_files.pop(transfer_id, None)
         if transfer is None:
             return
-        transfer["stream"].close()
+        if transfer["stream"] is not None:
+            transfer["stream"].close()
+            transfer["stream"] = None
         transfer["temp_path"].unlink(missing_ok=True)
 
     def mirror_sync_status(self) -> dict[str, tuple[bool, int]]:
@@ -1788,6 +2258,15 @@ class AppCore(QObject):
             )
             self.mirror_received.emit(fp)
         elif env.type == TYPE_CONTROL and env.payload.get("subtype") in {
+            CTL_PARTITION_LIST_REQUEST,
+            CTL_PARTITION_LIST,
+        }:
+            if env.sender != fp:
+                self.error.emit("Partition sender did not match the peer")
+                return
+            self._handle_partition_control(fp, env)
+            return
+        elif env.type == TYPE_CONTROL and env.payload.get("subtype") in {
             CTL_FILE_OFFER,
             CTL_FILE_ACCEPT,
             CTL_FILE_REJECT,
@@ -2264,12 +2743,39 @@ class AppCore(QObject):
 
     def _on_state(self, fp: str, state: str) -> None:
         self.state_changed.emit(fp, state)
+        if state == ConnState.CONNECTED.value:
+            self._schedule_coroutine(self._retry_paused_file_offers(fp))
         if (
             self.identity is not None
             and fp == self.identity.fingerprint_display
             and state == ConnState.CONNECTED.value
         ):
             self._schedule_mirror_sync()
+
+    async def _retry_paused_file_offers(self, fingerprint_display: str) -> None:
+        for transfer_id, transfer in list(self._outgoing_files.items()):
+            if (
+                transfer["peer"] != fingerprint_display
+                or transfer.get("status") != "paused"
+            ):
+                continue
+            transfer["status"] = "active"
+            try:
+                await self._send_transfer_control(
+                    fingerprint_display,
+                    CTL_FILE_OFFER,
+                    transfer_id=transfer_id,
+                    name=transfer["name"],
+                    size=transfer["size"],
+                )
+                self.file_transfer_updated.emit(
+                    fingerprint_display,
+                    transfer_id,
+                    "Retrying from the beginning",
+                )
+            except Exception as exc:
+                transfer["status"] = "paused"
+                self.error.emit(f"could not retry file offer: {exc}")
 
     def _on_closed(self, fp: str, reason: str | None) -> None:
         self._mirror_auth_peers.discard(fp)
@@ -2278,16 +2784,23 @@ class AppCore(QObject):
         self._mirror_request_addresses.pop(fp, None)
         for transfer_id, transfer in list(self._outgoing_files.items()):
             if transfer["peer"] == fp:
-                self._outgoing_files.pop(transfer_id, None)
+                transfer["status"] = "paused"
                 self.file_transfer_updated.emit(
-                    fp, transfer_id, "Transfer stopped: connection lost"
+                    fp, transfer_id, "Paused; reconnect to retry"
                 )
         for transfer_id, offer in list(self._incoming_file_offers.items()):
             if offer["peer"] == fp:
                 self._incoming_file_offers.pop(transfer_id, None)
         for transfer_id, transfer in list(self._incoming_files.items()):
             if transfer["peer"] == fp:
-                self._discard_incoming_file(transfer_id)
+                stream = transfer["stream"]
+                if stream is not None:
+                    stream.close()
+                transfer["stream"] = None
+                transfer["paused"] = True
+                self.file_transfer_updated.emit(
+                    fp, transfer_id, "Paused; reconnect to resume"
+                )
         self.connection_lost.emit(fp, reason or "connection lost")
 
     @staticmethod

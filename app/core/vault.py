@@ -64,6 +64,44 @@ def new_device_id() -> str:
     return secrets.token_hex(16)
 
 
+def _validate_chat_partition_settings(value: object) -> dict[str, dict]:
+    if not isinstance(value, dict):
+        raise ValueError("invalid per-chat partition settings")
+    validated: dict[str, dict] = {}
+    for fingerprint, preferences in value.items():
+        if not isinstance(fingerprint, str):
+            raise ValueError("invalid per-chat partition fingerprint")
+        try:
+            fingerprint_parse(fingerprint)
+        except ValueError as exc:
+            raise ValueError("invalid per-chat partition fingerprint") from exc
+        if not isinstance(preferences, dict):
+            raise ValueError("invalid per-chat partition preference")
+        enabled = preferences.get("enabled")
+        quota_bytes = preferences.get("quota_bytes")
+        retention_days = preferences.get("retention_days")
+        if type(enabled) is not bool:
+            raise ValueError("invalid per-chat partition enabled setting")
+        if (
+            type(quota_bytes) is not int
+            or quota_bytes < 0
+            or quota_bytes > 1024**5
+        ):
+            raise ValueError("invalid per-chat partition quota")
+        if retention_days is not None and (
+            type(retention_days) is not int
+            or retention_days < 1
+            or retention_days > 36500
+        ):
+            raise ValueError("invalid per-chat partition retention")
+        validated[fingerprint] = {
+            "enabled": enabled,
+            "quota_bytes": quota_bytes,
+            "retention_days": retention_days,
+        }
+    return validated
+
+
 SHAREABLE_SETTINGS = frozenset({"archive_enabled"})
 
 
@@ -207,6 +245,7 @@ class Settings:
     presence_enabled: bool = False
     auto_connect_enabled: bool = False
     chat_archive_enabled: dict[str, bool] = field(default_factory=dict)
+    chat_partition_settings: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.primary_device_id:
@@ -244,6 +283,10 @@ class Settings:
             "presence_enabled": self.presence_enabled,
             "auto_connect_enabled": self.auto_connect_enabled,
             "chat_archive_enabled": dict(self.chat_archive_enabled),
+            "chat_partition_settings": {
+                fingerprint: dict(preferences)
+                for fingerprint, preferences in self.chat_partition_settings.items()
+            },
         }
 
     @classmethod
@@ -312,6 +355,9 @@ class Settings:
                 fingerprint_parse(fingerprint)
             except ValueError as exc:
                 raise ValueError("invalid per-chat archive fingerprint") from exc
+        chat_partition_settings = _validate_chat_partition_settings(
+            d.get("chat_partition_settings", {})
+        )
         device_id = d.get("device_id") or new_device_id()
         trusted_mirrors = [
             TrustedMirror.from_dict(mirror) for mirror in mirrors
@@ -343,6 +389,7 @@ class Settings:
             presence_enabled=presence_enabled,
             auto_connect_enabled=auto_connect_enabled,
             chat_archive_enabled=dict(chat_archive_enabled),
+            chat_partition_settings=chat_partition_settings,
         )
 
 
@@ -726,6 +773,8 @@ class Vault:
                         raise ValueError(
                             "invalid per-chat archive fingerprint"
                         ) from exc
+            if k == "chat_partition_settings":
+                v = _validate_chat_partition_settings(v)
             setattr(
                 self.settings,
                 k,
@@ -734,6 +783,11 @@ class Vault:
                     if k == "shared_settings"
                     else dict(v)
                     if k == "chat_archive_enabled"
+                    else {
+                        fingerprint: dict(preferences)
+                        for fingerprint, preferences in v.items()
+                    }
+                    if k == "chat_partition_settings"
                     else v
                 ),
             )

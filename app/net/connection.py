@@ -47,11 +47,16 @@ from ..protocol.messages import (
     CTL_FILE_ERROR,
     CTL_FILE_OFFER,
     CTL_FILE_REJECT,
+    CTL_FILE_RESUME,
     CTL_KEYCHECK,
     CTL_MIRROR,
     CTL_MIRROR_REQUEST,
     CTL_PING,
     CTL_PONG,
+    CTL_PARTITION_LIST,
+    CTL_PARTITION_LIST_REQUEST,
+    CTL_PARTITION_FETCH,
+    CTL_PARTITION_FETCH_ERROR,
     CTL_ROTATE,
     CTL_SYNC_ACK,
     CTL_SYNC_DONE,
@@ -499,6 +504,11 @@ class PeerConnection:
                 CTL_FILE_CHUNK,
                 CTL_FILE_COMPLETE,
                 CTL_FILE_ERROR,
+                CTL_FILE_RESUME,
+                CTL_PARTITION_LIST_REQUEST,
+                CTL_PARTITION_LIST,
+                CTL_PARTITION_FETCH,
+                CTL_PARTITION_FETCH_ERROR,
             ) and self._on_message:
                 self._on_message(env)
             # pong / connect / keycheck: nothing to do here

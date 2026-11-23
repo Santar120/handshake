@@ -28,6 +28,9 @@ test.log
 dist/
 build/
 
+# --- Agent tooling state ---
+.multi-agent/
+
 # --- OS / editor cruft ---
 .DS_Store
 Thumbs.db

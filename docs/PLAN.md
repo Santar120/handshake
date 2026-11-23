@@ -136,19 +136,25 @@ mirrored. Replace that with a first-run flow (decided with user,
 - [x] Use the existing encrypted peer channel, bounded ordered chunks, size
       and SHA-256 verification, completion acknowledgement, and surfaced
       transfer status/errors.
-- [ ] Add resume/retry after interruption and a transfer manager for active
-      and completed transfers.
+- [x] Retry interrupted offers from byte zero after the peer reconnects.
+- [x] Add an in-session transfer manager for active/recent statuses.
+- [ ] Resume partial chunks; the current retry restarts from byte zero.
 
 ## Phase 6 — Optional per-chat Partition storage
 
-- [ ] Partition is explicitly enabled per conversation; both sides consent
-      before making persistent storage available to one another.
-- [ ] Store files in separate per-chat partitions. Each person chooses which
-      files to offer and whether to retrieve the other side's files
-      selectively or automatically. This is not a mirrored/cloud copy.
-- [ ] Provide a transfer window for browsing, uploading, retrieving, and
-      saving files locally (including to Downloads). Show availability when
-      the other peer is offline.
+- [x] Add a local storage engine with opaque per-peer directories, vault-key
+      encryption when enabled, integrity checks, configurable retention, and
+      explicit quota-eviction candidates; peer protocol integration remains.
+- [x] Persist a device-local opt-in, quota, and retention choice per chat.
+      Add a local Partition browser for adding, saving, and deleting files,
+      with a confirmation before quota-driven removal.
+- [x] Require both device-local opt-ins before exchanging Partition file-list
+      metadata; the peer protocol does not send file contents yet.
+- [x] Let users choose the files they add locally and selectively retrieve
+      listed files via recipient-approved Direct transfer.
+- [ ] Optional automatic retrieval and offline availability remain.
+- [x] Add a local Partition browser and remote metadata browsing. Remote file
+      retrieval uses a user-selected destination.
 - [ ] Give each person an adjustable per-chat storage cap and independent
       retention (forever or custom). Treat capacity and age-based retention
       separately.

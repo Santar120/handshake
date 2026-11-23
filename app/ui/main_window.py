@@ -44,6 +44,8 @@ from ..protocol.messages import TYPE_TEXT, Envelope
 from ..protocol.states import ConnState
 from .add_peer_dialog import AddPeerDialog
 from .chat_settings_dialog import ChatSettingsDialog
+from .partition_dialog import PartitionDialog
+from .transfer_manager_dialog import TransferManagerDialog
 from .identity_card_widget import IdentityCardWidget
 from .rotate_dialog import RotateKeysDialog, RotateResultDialog
 from .screen_lock import ScreenLockWatcher
@@ -476,6 +478,7 @@ class MainWindow(QMainWindow):
         self._status = QStatusBar()
         self.setStatusBar(self._status)
         self._update_statusbar()
+        self._file_transfer_history: dict[tuple[str, str], str] = {}
 
         # -- wire core signals ----------------------------------------------
         core.state_changed.connect(self._on_state)
@@ -683,6 +686,8 @@ class MainWindow(QMainWindow):
         if peer is None:
             return
         menu = QMenu(self)
+        partition_action = menu.addAction("Manage Partition…")
+        transfers_action = menu.addAction("Transfers…")
         settings_action = menu.addAction("Chat settings…")
         menu.addSeparator()
         props_action = menu.addAction("Properties…")
@@ -691,7 +696,17 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             remove_action = menu.addAction("Remove peer")
         chosen = menu.exec(self._peer_list.mapToGlobal(pos))
-        if chosen is settings_action:
+        if chosen is partition_action:
+            PartitionDialog(self._core, peer, self).exec()
+        elif chosen is transfers_action:
+            TransferManagerDialog(
+                self._core,
+                peer.alias,
+                peer.fingerprint_display,
+                self._file_transfer_history,
+                self,
+            ).exec()
+        elif chosen is settings_action:
             self._open_peer_settings(peer)
         elif chosen is props_action:
             self._show_peer_properties(peer)
@@ -706,12 +721,22 @@ class MainWindow(QMainWindow):
             settings.chat_archive_enabled.get(peer.fingerprint_display, True),
             settings.archive_enabled,
             self,
+            partition_settings=self._core.chat_partition_settings(
+                peer.fingerprint_display
+            ),
         )
         if dialog.exec() == ChatSettingsDialog.DialogCode.Accepted:
             try:
                 self._core.set_chat_archive_enabled(
                     peer.fingerprint_display,
                     dialog.archive_check.isChecked(),
+                )
+                partition = dialog.partition_preferences()
+                self._core.set_chat_partition_settings(
+                    peer.fingerprint_display,
+                    partition["enabled"],
+                    partition["quota_bytes"],
+                    partition["retention_days"],
                 )
             except Exception as exc:
                 QMessageBox.critical(self, "Chat settings", str(exc))
@@ -939,6 +964,7 @@ class MainWindow(QMainWindow):
     def _on_file_transfer_updated(
         self, fp: str, transfer_id: str, status: str
     ) -> None:
+        self._file_transfer_history[(fp, transfer_id)] = status
         peer = next(
             (peer for peer in self._core.peers() if peer.fingerprint_display == fp),
             None,

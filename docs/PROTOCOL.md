@@ -239,6 +239,10 @@ HELLO_ACK: b"HELLO_ACK-v1" || ... (same fields)
 | `file_chunk` | `transfer_id`, `index`, `data` | ordered base64 chunk (maximum 64 KiB before encoding) |
 | `file_complete` | `transfer_id`, `size`, `sha256` | finish a transfer; receiver replies with `ack: true` only after verifying and saving it |
 | `file_error` | `transfer_id`, `reason` | report a transfer failure |
+| `partition_list_request` | — | request the peer's Partition status and file list |
+| `partition_list` | `enabled`, `files` | report local opt-in and up to 200 file metadata entries |
+| `partition_fetch` | `file_id` | ask the peer to offer one listed file |
+| `partition_fetch_error` | `reason` | report a disabled Partition or unavailable file |
 
 Sync control messages are accepted only on an authenticated same-identity
 connection, and their device and session IDs must match that connection.
@@ -259,7 +263,14 @@ archived automatically. The receiver chooses whether to accept and where to
 save the file. Chunks must arrive in order; the receiver verifies the declared
 size and SHA-256 digest before atomically moving the temporary file to the
 chosen destination. The initial implementation does not resume a transfer
-after a connection loss.
+from its last byte after a connection loss. An outstanding offer is retried
+from the beginning once the peer reconnects.
+
+Partition list exchange is sent only over the authenticated peer connection.
+It exposes metadata only when the responding peer has enabled its local
+Partition for that conversation. Retrieval requests also require local opt-in
+on both sides and become recipient-approved Direct transfers; the receiver
+chooses the destination, and the sender's local Partition copy is unchanged.
 
 ## 8. Heartbeats & drop detection
 

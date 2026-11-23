@@ -38,6 +38,9 @@ encrypted channel.
 - Direct file transfers use the encrypted peer connection and require the
   recipient to accept and choose where to save the file. They are not added
   to the chat archive.
+- Optional per-chat Partition storage is device-local, with configurable quota
+  and retention. Both peers must opt in to browse and selectively retrieve
+  files; retrieval still uses a recipient-approved direct transfer.
 
 ## Status
 

@@ -125,6 +125,11 @@ def test_local_archive_preference_can_be_disabled_from_chat_settings(
 
     def disable_archive(dialog):
         dialog.archive_check.setChecked(False)
+        dialog.partition_check.setChecked(True)
+        dialog.partition_quota.setValue(12)
+        dialog.partition_retention.setCurrentIndex(
+            dialog.partition_retention.findData(90)
+        )
         return ChatSettingsDialog.Accepted
 
     monkeypatch.setattr(ChatSettingsDialog, "exec", disable_archive)
@@ -136,5 +141,10 @@ def test_local_archive_preference_can_be_disabled_from_chat_settings(
             core.settings().chat_archive_enabled[peer.fingerprint_display]
             is False
         )
+        assert core.chat_partition_settings(peer.fingerprint_display) == {
+            "enabled": True,
+            "quota_bytes": 12 * 1024**3,
+            "retention_days": 90,
+        }
     finally:
         window.close()
