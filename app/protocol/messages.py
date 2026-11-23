@@ -40,6 +40,11 @@ CTL_PARTITION_LIST = "partition_list"
 CTL_PARTITION_FETCH = "partition_fetch"
 CTL_PARTITION_FETCH_ERROR = "partition_fetch_error"
 
+# Media subtypes
+CTL_MEDIA_OFFER = "media_offer"
+CTL_MEDIA_ANSWER = "media_answer"
+CTL_MEDIA_REJECT = "media_reject"
+
 
 def new_message_id() -> str:
     """Globally unique message id (128 random bits, base64url).
@@ -113,3 +118,37 @@ class Envelope:
     ) -> "Envelope":
         payload = {"subtype": subtype, **extra}
         return cls(type=TYPE_CONTROL, sender=sender, seq=seq, ts=time.time(), payload=payload)
+
+    @classmethod
+    def media_offer(
+        cls, sender: str, seq: int, media_type: str, sdp: str
+    ) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"type": media_type, "sdp": sdp},
+        )
+
+    @classmethod
+    def media_answer(
+        cls, sender: str, seq: int, media_type: str, sdp: str
+    ) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"type": media_type, "sdp": sdp},
+        )
+
+    @classmethod
+    def media_reject(cls, sender: str, seq: int, reason: str) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"type": "reject", "reason": reason},
+        )
