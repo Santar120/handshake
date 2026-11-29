@@ -35,19 +35,41 @@ encrypted channel.
 - Optional LAN presence can advertise availability; a separate setting can
   auto-connect only to peers already added. Unknown peers still require
   confirmation before they are added.
+- **A second device can mirror the first**: on first run you can enter the
+  primary's address plus a one-time pairing key, and the new device becomes
+  a full copy (identity, peers, history) over the encrypted channel.
+  Devices in the same "mirror group" keep syncing new messages and
+  approved shared settings, and a device can be removed from the group
+  securely.
 - Direct file transfers use the encrypted peer connection and require the
-  recipient to accept and choose where to save the file. They are not added
-  to the chat archive.
+  recipient to accept and choose where to save the file. If a connection
+  drops mid-transfer, the receiving side reports which chunks it already
+  got so the transfer resumes from there instead of starting over. They are
+  not added to the chat archive.
 - Optional per-chat Partition storage is device-local, with configurable quota
   and retention. Both peers must opt in to browse and selectively retrieve
   files; retrieval still uses a recipient-approved direct transfer.
 
 ## Status
 
-**Phase 0 (MVP)** — onboarding, PIN, Identity Card, vault, add peer,
-connect/disconnect with full state machine and heartbeats, encrypted 1:1
-text chat, encrypted session archive, PyInstaller packaging for all three
-OSes.
+| Phase | What it adds | Status |
+|-------|--------------|--------|
+| 0 — MVP | Onboarding, PIN, Identity Card, add peer, connect/disconnect with state machine + heartbeats, encrypted 1:1 text chat, encrypted archive, PyInstaller packaging for all three OSes | ✅ Done |
+| 1 — SQLite archive | Per-message encrypted rows, globally unique message ids (GRID), legacy JSON auto-migration | ✅ Done |
+| 2 — Second device | One-time mirror over the encrypted channel + first-run "mirror a primary" flow with a one-time pairing key | ✅ Done |
+| 3 — Continuous mirroring | Per-device IDs, trusted-mirror roster, event-driven message sync, primary-authored shared state, secure revocation | ✅ Done |
+| 4 — Conflict rules | Append-only messages; primary-authored, revision-ordered shared state | ✅ Done |
+| 5 — Direct file transfers | Recipient-approved offers, ordered chunks with SHA-256 verification, resume after a dropped connection, in-session transfer manager | ✅ Done |
+| 6 — Per-chat Partitions | Opt-in encrypted file storage per conversation, per-chat quota + retention, both-sides browsing and recipient-approved retrieval | ✅ Done |
+| 7 — Voice & video calls | Not started — wire format scaffolded; call buttons appear (disabled) while connected | ⏳ Next |
+
+**What's next:** Phase 7 — voice calls carried over the existing encrypted
+channel (Opus audio inside `media` envelopes), then video. Call controls in
+the chat header are visible while connected and clearly marked unavailable
+until the media transport lands.
+
+The full roadmap and back-burner ideas live in
+[docs/PLAN.md](docs/PLAN.md).
 
 See `docs/` for the architecture, protocol, security model, and setup.
 

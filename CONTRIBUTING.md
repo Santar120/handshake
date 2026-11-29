@@ -47,13 +47,15 @@ python3.13 -m venv .venv
 
 ```
 app/
-  core/       # identity, crypto, vault, archive, AppCore (Qt bridge)
+  core/       # identity, crypto, vault, archive (+ sync outbox),
+              # partition, paths, addresses, AppCore (Qt bridge)
   protocol/   # handshake, encrypted channel, frames, messages, states
-  net/        # asyncio listener + dialer
-  ui/         # PySide6 widgets (onboarding, chat, identity card, settings)
+  net/        # asyncio listener + dialer + LAN discovery
+  ui/         # PySide6 widgets (onboarding, chat, identity card,
+              # settings, mirror/pairing, partition & transfer dialogs)
   main.py     # entry point
 tests/        # pytest suite (unit + loopback integration)
-docs/         # PROTOCOL.md, SECURITY.md, SETUP.md
+docs/         # PROTOCOL.md, SECURITY.md, SETUP.md, ARCHITECTURE.md, PLAN.md
 packaging/    # PyInstaller specs + build scripts (mac/win/linux)
 ```
 

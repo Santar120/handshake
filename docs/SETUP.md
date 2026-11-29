@@ -28,6 +28,30 @@ python3.13 -m venv .venv
 4. Enter their address `host:port` (e.g. `192.168.1.20:41337`).
 5. **Connect.** Either side can initiate — the app both listens and dials.
 
+## Adding a second device (mirror)
+
+To make a new computer a full copy of an existing one (same identity,
+peers, and history):
+
+1. **On the primary:** Settings → **Mirrors** → **Generate pairing key**.
+   A one-time key is shown as a `MIRROR-…` code; copy it (or note it
+   down) and keep it secret. Only the primary device can generate keys or
+   manage the mirror list.
+2. **On the new device:** at first run, choose **Mirror a primary
+   device…**, then enter the primary's address and the pairing key. The
+   new device dials out to the primary.
+3. **On the primary:** a prompt appears asking whether to allow this
+   device to mirror it. Approve it.
+4. The full bundle (identity, peers, settings, history) transfers over the
+   encrypted channel. If the primary uses a PIN, the new device asks for
+   it to unlock the bundle. The new device is now a full copy and keeps
+   in sync automatically.
+
+The devices then stay in sync: new messages and approved shared settings
+propagate between them. In Settings → **Mirrors** you can see the trusted
+mirrors and **revoke** one (which stops it from syncing and removes its
+access to the shared identity for mirroring).
+
 ## Where things live
 
 | Platform | Config directory |
@@ -40,9 +64,21 @@ Override with the `HANDSHAKE_HOME` environment variable.
 
 Contents:
 
-- `vault.json` — encrypted (or, if PIN skipped, plain) identity + peers
-- `archive/` — per-peer / per-group encrypted chat archives
-- `settings.json` — listen port, lock timeout, archive on/off, theme
+- `vault.json` — the identity (private + public keys, alias, fingerprint),
+  the peer list, and all settings (listen port, advertised address,
+  archive switch, theme, mirror pairing key, per-install device id and
+  signing key, trusted-mirror roster). When a PIN is set the whole file is
+  AES-256-GCM encrypted; without a PIN it is stored in plain text and the
+  app warns you.
+- `archive/archive.db` — SQLite. One row per message, each row
+  AES-256-GCM encrypted with the vault key when a PIN is set. Also holds
+  the mirror-sync outbox: queued message events awaiting delivery to each
+  trusted device, per-device delivery/acknowledgement records, and a dedup
+  index. Legacy per-peer JSON archives (`archive/<fingerprint>.json`) are
+  imported automatically on first open and removed.
+- `partitions/` — optional per-conversation file Partitions. Files are
+  stored per peer, AES-256-GCM encrypted with the vault key when a PIN is
+  set, with a small index per conversation.
 
 ## Building installers
 

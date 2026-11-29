@@ -1,7 +1,8 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-21. Working tree clean, `main` at `9f446ac`.
+> Last updated: 2026-11-29. Working tree clean, `main` at `b1ead91`,
+> **pushed to origin** (local and GitHub in sync).
 
 ## 1. What this project is
 
@@ -9,28 +10,68 @@
 **serverless peer-to-peer encrypted chat app** built from a single Python
 codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 
-- **Phase 0 (MVP), Phase 1 (SQLite archive), and Phase 2 (second-device
-  mirror) are COMPLETE.**
+- **Phases 0–6 are COMPLETE**: MVP, SQLite archive, second-device mirror
+  (one-time + first-run pairing), continuous mirroring (roster, event sync,
+  signed snapshots, revocation), conflict rules, direct file transfers
+  (with resume), and per-chat Partitions (quota + retention).
+- **Next is Phase 7 — voice/video calls.** Decided approach: media rides
+  the existing encrypted channel (Opus audio in `media` envelopes) — see
+  the Phase 7 section of `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
   up into smaller components."
+- The user wants the **repo pushed to GitHub** so the public history
+  doesn't sit stale — push after committing.
 - Repo: https://github.com/Santar120/handshake (public, branch `main`,
   `gh` CLI logged in as Santar120). License: GPL-3.0.
 
 ## 2. Environment (critical)
 
-- **macOS**, workspace: `/Users/santar/Library/CloudStorage/SynologyDrive-KittyCat/Handshake-p2p-chat`
+- **macOS**, workspace:
+  `/Users/santar/Library/CloudStorage/SynologyDrive-Home/Projects/Handshake-p2p-chat`
+  (the folder moved from the old `SynologyDrive-KittyCat` location — update
+  any saved paths).
 - ⚠️ Workspace is on **Synology Drive sync** — files can flap in/out of the
   git index. **Commit specific files, never `git add -A`.**
 - **Python 3.13.18** via Homebrew (`/opt/homebrew/bin/python3.13`). System
   `python3` is 3.9.6 — too old.
 - venv at `.venv` in workspace root. **Always use `.venv/bin/python`.**
   `python` is NOT on PATH.
-- Deps (installed): PySide6 6.12.0, cryptography 50.0.2, argon2-cffi
-  25.1.0, qrcode 8.2, Pillow, pytest 9.2.0, shiboken6 6.12.0.
-- Tests: **15 files, 126 tests, ALL GREEN** (last verified). Run:
-  `.venv/bin/python -m pytest tests/ -q`
+- Declared deps (`pyproject.toml`): PySide6, cryptography, argon2-cffi,
+  qrcode, Pillow. Installed in the venv: PySide6 6.12.0, cryptography
+  50.0.2, argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0, pytest 9.2.0,
+  shiboken6 6.12.0.
+- **Also installed but NOT declared** (left over from the abandoned WebRTC
+  attempt): aiortc 1.17.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14,
+  pylibsrtp 1.1.0. For Phase 7 we decided NOT to use aiortc — the audio
+  work should declare only what it needs (likely `av` + `pyaudio`) in
+  `pyproject.toml`.
+- Tests: **25 files, 174 tests, ALL GREEN** (verified 2026-11-29). Run:
+  `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
+
+### Audio library gotchas (learned 2026-11-29, for Phase 7)
+
+- **pyaudio 0.2.14 imports as lowercase `pyaudio`** (not `PyAudio`), and
+  the helpers are module-level: `pyaudio.get_portaudio_version_text()`,
+  `pa = pyaudio.PyAudio()`; `pa.open(...)` returns a `Stream`. The classic
+  `import PyAudio` fails. This venv's copy lives in a lowercase
+  `site-packages/pyaudio/` dir.
+- **av 19 has a NEW codec API.** The old
+  `av.CodecContext("opus", "w")` raises `RuntimeError`. Use:
+  ```python
+  enc = av.codec.Codec("opus", "w").create("audio")
+  enc.sample_rate = 48000; enc.layout = "mono"; enc.format = "s16"
+  enc.open()
+  packets = list(enc.encode(frame))        # flush: enc.encode(None)
+  raw = bytes(memoryview(p))               # Packet has NO to_bytes()
+  dec = av.codec.Codec("opus", "r").create("audio")  # + open()
+  for f in dec.decode(av.packet.Packet(raw)): ...
+  ```
+  Decoder output is **`fltp` (float32)** — scale by 32767 to get s16.
+  Opus frames are 960 samples (20 ms @ 48 kHz); a single isolated frame
+  decodes with visible startup error (codec warm-up), a continuous stream
+  decodes faithfully. `av.time_base` is an int in v19, not a class.
 
 ## 3. Crypto stack (LOCKED — do not change)
 
@@ -58,19 +99,27 @@ threading model. Wire format: `docs/PROTOCOL.md`. Crypto decisions:
 - asyncio networking on a background thread, bridged to PySide6 Qt UI via
   `AppCore(QObject)` with Qt signals.
 - Layout:
-  - `app/core/` — `vault.py` (Peer/Settings/Vault), `appcore.py` (AppCore
-    bridge), `identity.py` (Identity/PeerIdentity, card render/parse),
-    `addresses.py` (LAN/public IP detection, `best_address`), `crypto.py`,
-    `archive.py` (SQLite), `paths.py`
-  - `app/net/` — `listener.py` (inbound), `dialer.py` (outbound),
-    `connection.py` (PeerConnection, handshake both roles), `discovery.py`
-    (opt-in, time-limited LAN UDP beacons)
+  - `app/core/` — `vault.py` (Peer/Settings/Vault/TrustedMirror),
+    `appcore.py` (AppCore bridge), `identity.py` (Identity/PeerIdentity,
+    card render/parse), `addresses.py` (LAN/public IP detection,
+    `best_address`), `crypto.py`, `archive.py` (SQLite archive + mirror
+    sync outbox tables), `partition.py` (PartitionStore: per-conversation
+    encrypted file storage with quota + retention), `paths.py`
+  - `app/net/` — `listener.py` (inbound), `dialer.py` (outbound,
+    `connect_mirror` for first-run pairing), `connection.py`
+    (PeerConnection, handshake both roles), `discovery.py` (opt-in,
+    time-limited LAN UDP beacons)
   - `app/protocol/` — `frames.py`, `channel.py` (EncryptedChannel),
-    `handshake.py`, `messages.py`, `states.py`
+    `handshake.py`, `messages.py` (all subtypes incl. media scaffold),
+    `states.py`
   - `app/ui/` — `main_window.py` (MainWindow + ChatView),
-    `add_peer_dialog.py`, `settings_dialog.py`, `identity_card_widget.py`,
-    `lock_screen.py`, `screen_lock.py` (re-lock on OS screen lock),
-    `onboarding.py`, `rotate_dialog.py`, `theme.py`
+    `add_peer_dialog.py`, `settings_dialog.py` (incl. Mirrors subpage),
+    `identity_card_widget.py`, `lock_screen.py`, `screen_lock.py`
+    (re-lock on OS screen lock), `onboarding.py` (create identity OR mirror
+    a primary), `rotate_dialog.py`, `chat_settings_dialog.py` (per-chat
+    archive + partition settings), `partition_dialog.py` (file browser),
+    `transfer_manager_dialog.py`, `screen_share_config_dialog.py`,
+    `theme.py`
   - `app/main.py` — entry point
 
 ### Key data flow (peer address)
@@ -85,8 +134,12 @@ the card's address → `Peer.host`/`port`.
 - **`Peer`** (vault.py): `alias, x25519_pub, ed25519_pub, host, port,
   psk=None`; props `fingerprint`, `fingerprint_display`, `transport`
   (= `f"{host}:{port}"`); `to_dict`/`from_dict` (b64 keys).
-- **`Settings`** (vault.py): `listen_port, archive_enabled,
-  lock_timeout_minutes, theme, public_ip="", lan_ip="", custom_url=""`.
+- **`Settings`** (vault.py): `listen_port, archive_enabled, theme,
+  public_ip, lan_ip, custom_url, mirror_pairing_key, device_id,
+  device_signing_key, trusted_mirrors, primary_device_id, shared_settings,
+  shared_state_version, revoked_mirror_ids, presence_enabled,
+  auto_connect_enabled, chat_archive_enabled (per-chat overrides),
+  chat_partition_settings (per-chat enabled/quota/retention)`.
 - **`Vault`**: `add_peer` (updates existing by fingerprint, else appends),
   `remove_peer(fingerprint)`, `find_peer_by_fingerprint`,
   `update_settings(**kwargs)` (ValueError on unknown key),
@@ -102,25 +155,51 @@ the card's address → `Peer.host`/`port`.
   archives auto-migrate on first open.
 - **`AppCore`** signals: `state_changed(str,str)`,
   `message_received(str,object)`, `connection_lost(str,str)`, `error(str)`,
+  `peers_changed()`, `presence_changed(str)`, `settings_changed()`,
   `peer_discovered(str,str,str,int,str)`, `discovery_stopped()`,
-  `mirror_received(str)`. Methods: `start/stop`, `onboard/unlock/verify_pin`,
-  `add_peer(card_text, host, port, psk)`, `remove_peer(fp_display)`,
-  `connect/disconnect/is_connected(fp_display)`, `send_text` (returns the
-  envelope for local echo; archives the sender's own message),
-  `load_history`, `settings/update_settings` (restarts listener if port
-  changed), `advertised_address()`, `identity_card()/identity_qr_png()/
-  export_card_json()`, `export_bundle(path)/import_bundle(path, pin)`,
-  `start_discovery(duration)/stop_discovery()`, `rotate_keys()`, and the
-  mirror flow: `mirror_to(fp)`, `pending_mirror()`, `accept_mirror(pin)`,
-  `reject_mirror()`.
+  `mirror_received(str)`, `mirror_requested(str)`,
+  `file_offer_received(str,object)`, `file_transfer_updated(str,str,str)`,
+  `partition_listing_received(str,object)`. Methods: `start/stop`,
+  `onboard/unlock/verify_pin`, `add_peer(card_text, host, port, psk)`,
+  `remove_peer(fp_display)`, `connect/disconnect/is_connected(fp_display)`,
+  `send_text` (returns the envelope for local echo; archives the sender's
+  own message), `load_history`, `settings/update_settings` (restarts
+  listener if port changed), `advertised_address()`,
+  `identity_card()/identity_qr_png()/export_card_json()`,
+  `export_bundle(path)/import_bundle(path, pin)`,
+  `start_discovery(duration)/stop_discovery()`, `rotate_keys()`, the
+  mirror flow (`mirror_to(fp)`, `pending_mirror()`, `accept_mirror(pin)`,
+  `reject_mirror()`, `approve_mirror(fp)`, `reject_mirror_request(fp)`,
+  `mirror_sync_status()`, first-run `start_mirror_setup/connect_mirror/
+  cancel_mirror_setup`, and `connect_mirror(host, port, pairing_key)` for
+  the new device), file transfers (`send_file`, `accept_file`,
+  `reject_file`, `cancel_file_transfer` — resume is handled inside
+  `_handle_file_control` via `file_resume`/`next_index`), and Partitions
+  (`add/read/remove_partition_file`, `request_partition_listing`,
+  `request_partition_file`, `set_chat_partition_settings`).
+- **Mirror management in Settings**: the pairing key is
+  `generate_mirror_key()` (a module-level function in vault.py —
+  `MIRROR-` + 8 base32 groups) written through
+  `update_settings(mirror_pairing_key=…)`; the trusted-mirror roster and
+  revocation are edited by mutating `settings.trusted_mirrors` /
+  `revoked_mirror_ids` in the Mirrors subpage (only the primary may manage
+  them) — revocation records a tombstone and the primary propagates a
+  signed roster snapshot. First-run mirror onboarding uses the temporary
+  identity path in `onboarding.py` + `AppCore.connect_mirror`.
 - **`Listener`**: inbound; unknown peers → `REJ_UNKNOWN_PEER` via
   `peer_lookup(x25519_pub, ed25519_pub)`.
 - **`PeerConnection`**: `run()` = recv_loop → handshake (dialer or listener
-  role) → CONNECTED → `CTL_CONNECT` → read_loop + heartbeat_loop.
+  role) → CONNECTED → `CTL_CONNECT` (+ `CTL_MIRROR_REQUEST` if this is a
+  first-run mirror dial; + `CTL_SYNC_REQUEST` if the remote device id is
+  known, i.e. a trusted mirror) → read_loop + heartbeat_loop.
   Constants: `HEARTBEAT_INTERVAL=10.0, KEEPALIVE_TIMEOUT=30.0,
-  DIAL_TIMEOUT=10.0`. Control dispatch: ping/pong/keycheck handled locally;
-  `rotate` and `mirror` forwarded to AppCore (`mirror` handled; `rotate`
-  is a stub — rotation is local-only today).
+  DIAL_TIMEOUT=10.0, HANDSHAKE_TIMEOUT=15.0`. `_send_control`
+  auto-enriches `mirror_request` with `device_id`, `device_public_key`
+  (derived from the per-install signing key) and `listen_port`.
+  Control dispatch: ping/pong/keycheck handled locally; `sync_*` validated
+  against the authenticated device id; `rotate`, `mirror`,
+  `mirror_request`, `file_*`, `partition_*` forwarded to AppCore
+  (`rotate` is a stub — rotation is local-only today).
 - **`MainWindow`**: sidebar (My identity card, Peers `QListWidget` with
   `UserRole`=fingerprint_display, Add peer / Rotate keys / Settings
   buttons, minimize/expand toggle), `QStackedWidget` (identity page +
@@ -129,63 +208,72 @@ the card's address → `Peer.host`/`port`.
 - **`ChatView`**: iPhone-style bubbles — mine right, theirs left, text
   only (no in-bubble name/time), date dividers, correct sides restored on
   resume (sender archives its own messages). Chat header shows the peer's
-  name only (no fingerprint), a connected/disconnected pill, and a single
-  Connect or Disconnect button (whichever applies). Right-click a bubble →
-  Copy message / Copy time / Details… (sender, full time, type, sequence,
-  message ID, sender fingerprint).
+  name only (no fingerprint), a connected/disconnected pill, a single
+  Connect or Disconnect button (whichever applies), and the Voice /
+  Video / Screen-share call buttons — visible only while connected and
+  currently **disabled with a "not available yet" tooltip** (Phase 7 will
+  enable them). A file button opens the transfer picker; sent file offers
+  and transfer status surface via the transfer manager. Right-click a
+  bubble → Copy message / Copy time / Details… (sender, full time, type,
+  sequence, message ID, sender fingerprint).
 - **`AddPeerDialog`**: `card_edit`, `host_edit`, `port_edit`, `psk_edit`;
   `_validate_card()` pre-fills host/port from the parsed card (user can
   override); `peer_fields()` → `(card_text, host, port, psk)`.
-- **`SettingsDialog`**: settings, peers, export/import bundle, and
-  "Add a second device…" (`_mirror_device` — lists connected peers, sends
-  the mirror to the first one).
+- **`SettingsDialog`**: general settings (port, address, theme, global
+  archive switch), separate presence + auto-connect toggles, export/import
+  backup bundle, and a **Mirrors** subpage (generate/revoke the pairing
+  key, trusted-mirror list with per-mirror connection + queued-delivery
+  status, revoke a mirror).
 
-## 5. Git history (newest first)
+## 5. Git history (newest first — top ~16; full log in git)
 
 ```
+b1ead91 Add screen share configuration with frame rate and bitrate controls
+95b4d42 Add video call message infrastructure
+296bc96 Add partition storage, transfer resume, and mirror sync
+c6128d0 Document direct file transfer behavior
+43c8e9e Add recipient-approved direct file transfers
+cea7a22 Polish settings and add per-chat preferences
+250ff4f Make all identity card labels transparent
+51b7591 Tighten collapsed sidebar and identity card styling
+9811ea1 Stack sidebar controls vertically when collapsed
+eafa580 Move identity action into sidebar navigation
+9dcc40a Verify LAN auto-connect end to end
+10fe5d3 Add opt-in LAN presence and auto-connect
+4964d6b Show mirror sync delivery status
+80c7472 Propagate mirror revocations securely
+c8c8332 Add continuous mirror sync and shared state
+8914407 Plan Phase 2b: first-run mirror-a-primary flow with pairing key
 9f446ac Document architecture: component map, key flows, and seams
-15f229d Add second-device mirror over the encrypted channel
-8555d35 Polish chat UI: clean bubbles, name-only header, single button, sidebar toggle
-45b8243 Migrate chat archive to SQLite with per-message IDs
-90de414 Add date dividers and right-click menu to chat bubbles
-f9b7cce Align chat bubbles: mine on the right, theirs on the left
-1a66a4d Put bubble time on the same line as the sender name
-0077200 Fix resumed chats losing message sides; improve bubble distinction
-245f096 Lock app when the screen locks instead of on inactivity
-7b09376 Echo sent messages in the sender's own chat view
-a56c409 Allow multiple discovery instances on one machine via port range
-a4017cf Add LAN peer discovery and auto-detect LAN IP on first launch
-76ea721 Add right-click Remove peer menu; fix public-IP detect crash
-056beda Fix settings dialog crash and clean up shutdown
-5643b32 Add address feature (public/LAN/custom URL) and fix nav, connect, and exit bugs
-9fb9ef9 Upgrade to Python 3.13
-6f68c5a Add port to identity card; make own identity clickable to reshare
-10b62bc Allow HANDSHAKE_PORT override for the default listen port
-e40a677 Add GPL-3.0 license and contributing guide
-ca18db2 Initial commit: Handshake P2P encrypted chat (Phase 0 MVP)
+... (older: second-device mirror, SQLite archive, UI polish, MVP)
 ```
+
+`main` is pushed to `origin` and local/remote are in sync (as of
+2026-11-29). **Push after committing** so the public repo doesn't sit
+stale.
 
 ## 6. PENDING WORK — next up (see docs/PLAN.md for the full roadmap)
 
-**Phase 2 (second-device mirror) is DONE** (commit 15f229d): Settings →
-"Add a second device…" sends the full identity bundle (keys, peers,
-settings, history) over the already-encrypted channel as a `CTL_MIRROR`
-control message; the receiver confirms (entering the source PIN if the
-bundle is encrypted) and becomes a full copy.
+**Phases 0–6 are DONE.** The remaining top item is:
 
-Next, in priority order:
-
-1. **Phase 3 — Continuous mirroring.** After the initial mirror, keep both
-   devices in sync: new messages, new peers, settings changes. Sync uses
-   message ids (the GRID) for dedup and last-write-wins for editable data.
-   Primary device is the source of truth when both are online.
-2. **Phase 4 — Conflict rules.** Document and enforce: append-only
-   messages merge cleanly; editable fields use last-write-wins; primary
-   device wins ties.
-3. **Back burner** (recorded in PLAN.md, not scheduled): relay system
-   (user-run relays that only advertise availability — solves the
-   coffee-shop outgoing-only case), passive check/listen (auto-reconnect
-   without manual dialing), per-chat settings.
+1. **Phase 7 — Voice and video calls.** Decided approach: media rides the
+   **existing encrypted channel** — Opus audio (20 ms frames @ 48 kHz
+   mono) sent as `media` envelopes, with signaling reusing the scaffolded
+   `media_offer`/`media_answer`/`media_reject` messages. **No WebRTC/DTLS/
+   ICE, no extra ports** — the session key from the normal handshake stays
+   the only key, so all media is end-to-end encrypted like text. An earlier
+   attempt to wire in WebRTC/aiortc was **abandoned** (broke the build; a
+   broken copy is preserved in a local `git stash`, not in history) because
+   it would have introduced a second, non-locked crypto path.
+   Suggested small steps: (a) standalone audio capture→Opus→playback
+   module + headless unit test; (b) voice call lifecycle + in-call UI;
+   (c) video after voice is stable. See PLAN.md Phase 7 and the av/
+   pyaudio gotchas in §2.
+2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
+   handling/retention choices in Direct mode; in-eviction prompt options
+   (raise cap / preserve files) for Partitions.
+3. **Back burner** (unscheduled): relay system, passive check/listen,
+   per-chat settings expansion, friend-of-friend forwarding.
 
 ## 7. Gotchas (learned the hard way)
 
@@ -215,5 +303,8 @@ Next, in priority order:
 
 ## 8. Memory
 
-- Repo memory: `/memories/repo/handshake.md`. Update it when work
-  completes.
+- If this environment has a repo memory file (e.g.
+  `/memories/repo/handshake.md`), keep it in sync when work completes.
+  **This `SESSION-TRANSFER.md` is the canonical handoff** — update it at
+  the end of every work session: header (date / commit / push state),
+  environment, git history top, and pending work.

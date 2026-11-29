@@ -229,6 +229,8 @@ HELLO_ACK: b"HELLO_ACK-v1" || ... (same fields)
 | `connect`  | `alias`                 | "I'm connected" notice |
 | `disconnect` | —                     | clean close notice |
 | `rotate`   | `new_card` (text)       | key-rotation notice |
+| `mirror_request` | `device_id`, `device_public_key`, `listen_port` | first-run mirror: a key-authenticated unknown installation asks the primary for permission before the bundle is sent |
+| `mirror`   | `bundle`, `device_id`, `device_public_key`, `host`, `listen_port` | encrypted identity bundle (keys, peers, settings, history) to be imported by the receiver |
 | `sync_request` | `device_id`, `session_id` | begin an authenticated mirror sync session |
 | `sync_event` | `device_id`, `session_id`, `event_id`, `peer`, `envelope` | deliver one archived message to an authenticated mirror |
 | `sync_ack` | `device_id`, `session_id`, `event_id` | acknowledge durable receipt of a sync event |
@@ -239,6 +241,7 @@ HELLO_ACK: b"HELLO_ACK-v1" || ... (same fields)
 | `file_chunk` | `transfer_id`, `index`, `data` | ordered base64 chunk (maximum 64 KiB before encoding) |
 | `file_complete` | `transfer_id`, `size`, `sha256` | finish a transfer; receiver replies with `ack: true` only after verifying and saving it |
 | `file_error` | `transfer_id`, `reason` | report a transfer failure |
+| `file_resume` | `transfer_id`, `next_index` | receiver tells the sender the index of the first chunk it still needs; the sender continues from `next_index` |
 | `partition_list_request` | — | request the peer's Partition status and file list |
 | `partition_list` | `enabled`, `files` | report local opt-in and up to 200 file metadata entries |
 | `partition_fetch` | `file_id` | ask the peer to offer one listed file |
@@ -258,19 +261,55 @@ Mirrors accept snapshots only from the configured primary device and apply
 only revisions newer than their stored revision. Peer credentials in a
 snapshot are sent only inside the encrypted, trusted-mirror channel.
 
+`mirror_request` and `mirror` are used by the first-run "mirror a primary"
+flow. A new device that authenticated with the primary's one-time pairing
+key (PSK) sends `mirror_request` right after connecting; the primary
+validates the device credentials and prompts its user before approving. On
+approval the primary sends `mirror` with the full identity `bundle` plus the
+primary's `device_id`, `device_public_key`, advertised `host`, and
+`listen_port`. The receiving device imports the bundle (entering the
+primary's PIN when the vault is encrypted) and becomes a full copy of the
+primary's identity and history. The pairing key itself is never sent over
+the connection and is cleared after the bundle is delivered.
+
 Direct file transfers use the authenticated peer connection and are not
 archived automatically. The receiver chooses whether to accept and where to
 save the file. Chunks must arrive in order; the receiver verifies the declared
 size and SHA-256 digest before atomically moving the temporary file to the
-chosen destination. The initial implementation does not resume a transfer
-from its last byte after a connection loss. An outstanding offer is retried
-from the beginning once the peer reconnects.
+chosen destination.
+
+When a connection drops mid-transfer, both sides pause the transfer. On
+reconnect the sender re-sends the `file_offer`; the receiver reopens the
+partial temporary file and replies with `file_resume` carrying the index of
+the first chunk it still needs (`next_index = 0` when nothing was received).
+The sender then continues from that index — an interrupted transfer resumes
+from the last received chunk instead of starting over.
 
 Partition list exchange is sent only over the authenticated peer connection.
 It exposes metadata only when the responding peer has enabled its local
 Partition for that conversation. Retrieval requests also require local opt-in
 on both sides and become recipient-approved Direct transfers; the receiver
 chooses the destination, and the sender's local Partition copy is unchanged.
+
+### Media messages (`type: "media"`)
+
+`type: "media"` is reserved for call and screen-share traffic (Phase 7).
+The envelope factories and subtypes are defined now; the media transport
+that would populate them is **not implemented yet**, so these envelopes are
+not currently produced or acted upon by the connection. The wire shape, so
+that a future transport lands without a format change:
+
+| payload fields              | meaning |
+|-----------------------------|---------|
+| `media_offer`  `type`, `sdp` | caller proposes a media session |
+| `media_answer` `type`, `sdp` | callee accepts and replies |
+| `media_reject` `type`, `reason` | callee declines |
+| `screen_share_config` `enabled`, `frame_rate`, `bitrate_tier` | negotiated screen-share parameters |
+| `screen_share_start` —      | begin sharing |
+| `screen_share_stop` —       | end sharing |
+
+When media is implemented, frames are carried as `media` envelopes over the
+existing encrypted channel (see PLAN.md, Phase 7).
 
 ## 8. Heartbeats & drop detection
 

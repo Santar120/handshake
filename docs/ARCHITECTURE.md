@@ -18,7 +18,8 @@ flowchart TB
         V[vault.py<br/>Vault / Peer / Settings]
         ID[identity.py<br/>Identity / PeerIdentity]
         CR[crypto.py<br/>key derivation, AEAD]
-        AR[archive.py<br/>SQLite archive]
+        AR[archive.py<br/>SQLite archive + sync outbox]
+        PT[partition.py<br/>PartitionStore]
     end
 
     subgraph NET["app/net — asyncio networking (loop thread)"]
@@ -38,8 +39,8 @@ flowchart TB
     UI -- "Qt signals / method calls" --> AC
     AC -- "run_coroutine_threadsafe" --> NET
     NET --> PROTO
-    AC --> V & ID & AR
-    V & ID & AR --> CR
+    AC --> V & ID & AR & PT
+    V & ID & AR & PT --> CR
 ```
 
 Rules that keep the layers honest:
@@ -61,10 +62,11 @@ Rules that keep the layers honest:
 | File | Role |
 | --- | --- |
 | `appcore.py` | The bridge. Owns the vault, archive, dialer, listener, discovery. Runs a dedicated asyncio loop on a background thread; the UI talks to it through Qt signals (thread-safe) and coroutine-wrapping helpers (`_run` = `run_coroutine_threadsafe`). All lifecycle (onboard, unlock, connect, send, mirror) goes through here. Archive writes honor the global archive switch and the device-local per-conversation override. |
-| `vault.py` | `Vault` = the on-disk identity store (`vault.json`): identity, peers, settings, per-install device ID/signing key, and the trusted-mirror roster. `Settings.chat_archive_enabled` stores device-local per-conversation archive overrides. `create` / `open` / `save`, `export_bundle` / `import_bundle` (full identity + history transfer), `rotate_identity`. A PIN-protected vault derives its key from the PIN (Argon2id → AES-256-GCM); a PIN-less vault stores the key in the file. |
+| `vault.py` | `Vault` = the on-disk identity store (`vault.json`): identity, peers, settings, per-install device ID/signing key, and the trusted-mirror roster. `Settings` also carries the mirror pairing key, the primary device id, shared-state revision, revoked-mirror tombstones, presence/auto-connect switches, per-conversation archive overrides, and per-conversation Partition settings (enabled, quota, retention). `create` / `open` / `save`, `export_bundle` / `import_bundle` (full identity + history transfer), `rotate_identity`. A PIN-protected vault derives its key from the PIN (Argon2id → AES-256-GCM); a PIN-less vault stores the key in the file. |
 | `identity.py` | `Identity` (long-term X25519 + Ed25519 keypair, alias, fingerprint, signing) and `PeerIdentity` (a peer's public half). Also `parse_card` — turns an Identity Card (text or QR) into a `PeerIdentity`. |
 | `crypto.py` | All key material: `derive_vault_key` (PIN → vault key), `derive_session_key` (ECDH + fingerprints + optional PSK → session key), `derive_nonce_prefixes`, `key_check`, plus the raw AEAD primitives (X25519, Ed25519, ChaCha20-Poly1305, AES-256-GCM). |
-| `archive.py` | `Archive` — SQLite (`archive/archive.db`), one row per message, each row AES-256-GCM encrypted with the vault key. Every envelope carries a globally unique message id (the "GRID"), so inserts are idempotent (`INSERT OR IGNORE`) — re-deliveries and future syncs can't duplicate. Legacy JSON archives auto-migrate on first open. |
+| `archive.py` | `Archive` — SQLite (`archive/archive.db`). Message table: one row per message, each row AES-256-GCM encrypted with the vault key. Every envelope carries a globally unique message id (the "GRID"), so inserts are idempotent (`INSERT OR IGNORE`) — re-deliveries and syncs can't duplicate. Also holds the mirror-sync outbox: `sync_events` (encrypted queued messages), `sync_deliveries` (per-device pending/acknowledged), and `sync_seen` (dedup). Legacy JSON archives auto-migrate on first open. |
+| `partition.py` | `PartitionStore` — optional per-conversation file storage under `partitions/`. One directory per peer; each file is written with a small JSON header + an AES-256-GCM-encrypted blob (vault key when a PIN is set). Enforces a per-conversation byte quota and optional age-based retention (expired files are dropped on the next listing). Quota eviction candidates are surfaced to the caller, never silently deleted. |
 | `paths.py` | Where data lives: `~/.config/handshake/` (or `$HANDSHAKE_HOME` in tests). `vault.json` + `archive/`. |
 | `addresses.py` | LAN IP detection and "best address" selection for the Identity Card. |
 
@@ -75,7 +77,7 @@ Rules that keep the layers honest:
 | `handshake.py` | The HELLO / HELLO_ACK exchange (PROTOCOL.md §4–5): build/verify signed hellos, reject reasons, and `derive_session` → (session key, key check, two nonce prefixes). Symmetric — works whether A dials B or B dials A. |
 | `channel.py` | `EncryptedChannel` — ChaCha20-Poly1305 framing with per-direction monotonic counters (PROTOCOL.md §6). Enforces in-order frames (replay/reorder protection within a session). |
 | `frames.py` | Length-prefixed frame codec (`FrameReader`) and the HELLO / HELLO_REJECT wire messages. |
-| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (text / control / typing), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes: `ping`/`pong`, `connect`/`disconnect`, `keycheck`, `rotate`, `mirror`. |
+| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (`text` / `typing` / `control` / `media` / `sync_state`), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes cover liveness (`ping`/`pong`), lifecycle (`connect`/`disconnect`/`rotate`), mirroring (`mirror`, `mirror_request`, `sync_request`/`sync_event`/`sync_ack`/`sync_done`), direct file transfers (`file_offer`/`accept`/`reject`/`chunk`/`complete`/`error`/`resume`), and Partition listing/retrieval (`partition_*`). Media subtypes (`media_offer`/`answer`/`reject`, `screen_share_*`) are scaffolded for Phase 7. |
 | `states.py` | The connection state machine: `DISCONNECTED → CONNECTING → HANDSHAKE → CONNECTED → CLOSING → DISCONNECTED`. |
 
 ### app/net
@@ -91,13 +93,17 @@ Rules that keep the layers honest:
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box). The only UI file that talks to `AppCore` directly. |
-| `settings_dialog.py` | Settings, export/import backup, and separate device-local presence and auto-connect controls; mirror pairing and the trusted-mirror roster are grouped in a dedicated subpage. |
+| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls — visible while connected, disabled with a "not available yet" tooltip until Phase 7 lands). The only UI file that talks to `AppCore` directly. |
+| `settings_dialog.py` | General settings (port, address, theme), export/import backup, separate device-local presence and auto-connect controls, and a Mirrors subpage: generate/revoke the pairing key, list trusted mirrors with per-mirror connection and queued-delivery status, and revoke a mirror. |
 | `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
 | `add_peer_dialog.py` | Paste/scan an Identity Card, set host/port/PSK. |
 | `identity_card_widget.py` | Shows this device's card + QR. |
 | `rotate_dialog.py` | Key rotation confirmation. |
+| `chat_settings_dialog.py` | Per-conversation preferences: local archive override and Partition settings (enable, storage limit, retention). Device-local only. |
+| `partition_dialog.py` | Per-conversation Partition browser: add/save/delete local files, browse the peer's listed files, retrieve files as recipient-approved transfers. Prompts before quota-driven removals. |
+| `transfer_manager_dialog.py` | In-session list of active, paused, and completed direct file transfers. |
+| `screen_share_config_dialog.py` | Frame-rate and bitrate-tier choice for the (future) screen-share session. |
 | `theme.py` | Styling. |
 
 ## Key flows
@@ -158,10 +164,17 @@ socket → frame → channel.decrypt → Envelope
         → ChatView.on_message → bubble
 ```
 
-Control messages are filtered in `PeerConnection` (ping/pong/keycheck are
-handled locally); `rotate` and `mirror` are forwarded to `AppCore`
-(`mirror` is handled; `rotate` is a stub for future use — key rotation
-today is local-only via `AppCore.rotate_keys`).
+Control messages are filtered in `PeerConnection`: `ping`/`pong`/`keycheck`
+are handled locally; `sync_request`/`sync_event`/`sync_ack`/`sync_done` are
+validated against the connection's authenticated device id before
+forwarding; and `rotate`, `mirror`, `mirror_request`, the `file_*`
+transfer subtypes, and the `partition_*` subtypes are forwarded to
+`AppCore` for processing (mirror approval, transfers, Partition listing).
+`rotate` is a notification stub for now — key rotation today is local-only
+via `AppCore.rotate_keys`. Non-control message types (text, typing,
+media) pass through to `AppCore._on_message`, which archives text, routes
+control, and surfaces everything to the UI via the `message_received`
+signal (the chat view renders only text bubbles today).
 
 ### First-run mirror pairing
 
@@ -169,10 +182,12 @@ today is local-only via `AppCore.rotate_keys`).
 Primary: Settings → generate/copy pairing key
   → persist the 160-bit key in vault settings
   → unknown inbound identity can authenticate with this key as the PSK
-  → encrypted CTL_MIRROR_REQUEST includes the new installation's device ID
-  → UI approval
+  → encrypted CTL_MIRROR_REQUEST carries the new installation's device_id,
+    device_public_key, and listen_port (the public key is derived from the
+    per-install signing key, not sent raw)
+  → AppCore validates the credentials, emits mirror_requested → UI approval
   → register that device in the trusted-mirror roster
-  → send CTL_MIRROR with the full identity bundle
+  → send CTL_MIRROR with the full identity bundle + device/host/port
   → clear the one-time pairing key after successful send
 
 New device: first-run onboarding → enter primary address + pairing key
@@ -199,15 +214,49 @@ outbox and acknowledgements; signed primary-authored roster snapshots
 propagate revocations. See PLAN.md for the completed conflict rules and
 the optional, unscheduled relay expansion.
 
+### Direct file transfer
+
+```
+Sender: send_file(fp, path) → file_offer(name, size) → wait
+Receiver: approve + choose destination → file_accept
+Sender: file_chunk(index, data) … in order (64 KiB chunks, 100 MiB max)
+Sender: file_complete(size, sha256)
+Receiver: verify digest → atomic move → ack: true
+On disconnect: both sides pause; on reconnect the sender re-offers and the
+receiver replies file_resume(next_index) so delivery continues from the last
+received chunk. Transfers are not archived.
+```
+
+### Per-chat Partition
+
+```
+Both peers must opt in (chat settings) before any listing crosses the wire.
+partition_list_request ⇄ partition_list(enabled, ≤200 metadata entries)
+partition_fetch(file_id) → the peer offers that file as a normal
+recipient-approved direct transfer; the receiver chooses the destination
+and the sender's local copy is unchanged. Local add/save/delete happen
+through the Partition browser; quota overruns list the oldest files that
+must go and ask for explicit confirmation (default: keep).
+```
+
+### Presence & auto-connect
+
+```
+Opt-in (device-local): Discovery emits LAN UDP beacons carrying the public
+identity card. Receiving an opt-in beacon updates the peer's presence
+(presence_changed) without adding anyone. A separate auto-connect option
+re-dials recently-seen, already-added peers only.
+```
+
 ## Where things connect (the seams)
 
 | Seam | Mechanism |
 | --- | --- |
 | UI → AppCore | Direct method calls (`send_text`, `connect`, …). Safe: they just submit coroutines to the loop. |
-| AppCore → UI | Qt signals (`message_received`, `state_changed`, `error`, `peer_discovered`, `mirror_received`, …). Emitted from the loop thread; Qt marshals them to the UI thread. |
+| AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`. Emitted from the loop thread; Qt marshals them to the UI thread. |
 | AppCore → asyncio | `core._run(coro)` = `run_coroutine_threadsafe` + wait. The UI thread blocks briefly; the loop thread does the I/O. |
 | net → AppCore | Plain callbacks passed at construction: `on_message`, `on_state`, `on_closed` (wrapped by `Dialer`/`Listener` to add the peer fingerprint). |
-| Vault key → everything | The vault key (from the PIN, or stored) is handed to `Archive` (per-message AES-GCM) and used to encrypt/decrypt bundles. It never leaves `app/core`. |
+| Vault key → everything | The vault key (from the PIN, or stored) is handed to `Archive` (per-message + sync-outbox AES-GCM), to `PartitionStore` (per-file AES-GCM), and used to encrypt/decrypt identity bundles. It never leaves `app/core`. |
 | Session key → channel | Derived per connection in `handshake.derive_session`; lives only in that `EncryptedChannel` instance. |
 
 ## Threading model
@@ -222,10 +271,20 @@ the optional, unscheduled relay expansion.
 
 ```
 $HANDSHAKE_HOME/            (default: ~/.config/handshake/)
-├── vault.json              identity, peers, settings, primary/device IDs, trusted mirrors
-└── archive/
-    └── archive.db          SQLite, one encrypted row per message
+├── vault.json              identity, peers, ALL settings, primary/device IDs,
+│                           pairing key, trusted mirrors
+├── archive/
+│   └── archive.db          SQLite: messages (one encrypted row each) +
+│                           mirror-sync outbox (sync_events, sync_deliveries,
+│                           sync_seen)
+└── partitions/             optional per-conversation file storage,
+                            one directory per peer, encrypted blobs
 ```
+
+Everything lives in `vault.json` — there is no separate `settings.json`.
+When a PIN is set, `vault.json`, every `archive.db` row, and every
+partition blob are all AES-256-GCM encrypted with the derived vault key;
+without a PIN they are stored in plaintext.
 
 Trusted mirrors receive versioned full snapshots of the primary's peer list
 and opted-in shared settings through the encrypted per-device sync outbox.

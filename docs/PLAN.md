@@ -136,9 +136,12 @@ mirrored. Replace that with a first-run flow (decided with user,
 - [x] Use the existing encrypted peer channel, bounded ordered chunks, size
       and SHA-256 verification, completion acknowledgement, and surfaced
       transfer status/errors.
-- [x] Retry interrupted offers from byte zero after the peer reconnects.
+- [x] Interrupted transfers pause when the connection drops; on reconnect
+      the sender re-offers and the receiver replies with `file_resume`
+      (last received chunk index) so delivery continues from there instead
+      of restarting from byte zero (zero only when nothing was received).
 - [x] Add an in-session transfer manager for active/recent statuses.
-- [ ] Resume partial chunks; the current retry restarts from byte zero.
+- [x] Resume partial chunks (`file_resume` carries `next_index`).
 
 ## Phase 6 — Optional per-chat Partition storage
 
@@ -155,23 +158,49 @@ mirrored. Replace that with a first-run flow (decided with user,
 - [ ] Optional automatic retrieval and offline availability remain.
 - [x] Add a local Partition browser and remote metadata browsing. Remote file
       retrieval uses a user-selected destination.
-- [ ] Give each person an adjustable per-chat storage cap and independent
+- [x] Give each person an adjustable per-chat storage cap and independent
       retention (forever or custom). Treat capacity and age-based retention
-      separately.
-- [ ] Before quota eviction, show affected older files and let the owner
-      increase the cap, pause/preserve files, or explicitly approve a
-      keep-newest/remove-oldest policy. Never silently delete.
-- [ ] Keep local deletion separate from a request to delete another person's
+      separately. (Chat settings: storage limit 1–1024 GiB + retention
+      forever/30/90/custom days; both device-local, applied per conversation.)
+- [x] Before quota eviction, show affected older files and let the owner
+      explicitly approve a remove-oldest policy. Never silently delete.
+      (Adding a file that would exceed the cap lists the oldest files that
+      must go and asks "Remove them and continue?" — default No.)
+- [ ] Offer in that same prompt the options to increase the cap or
+      preserve specific files instead of removing them (today it is
+      approve / cancel only).
+- [x] Keep local deletion separate from a request to delete another person's
       copy; each person controls their own partition and retention.
+      (Deletion in the Partition browser is local-only; there is no wire
+      message that deletes a peer's copy, and retrieving a file leaves the
+      sender's Partition copy untouched.)
 
 ## Phase 7 — Voice and video calls
 
-- [ ] Implement voice calls with explicit microphone permission, call
-      signaling, encrypted media transport, and connected/disconnected
-      lifecycle handling.
-- [ ] Add video after voice is stable, including camera permission and
-      encrypted media transport. Call controls remain hidden while
-      disconnected.
+**Decided approach (2026-11-29): media rides the existing encrypted
+channel.** Voice is captured locally, encoded to Opus (20 ms frames at
+48 kHz mono), and sent as `media` envelopes over the already-encrypted
+peer connection. Signaling reuses the scaffolded `media_offer` /
+`media_answer` / `media_reject` wire messages. No WebRTC, no DTLS, no ICE,
+no extra ports — the session key established by the normal handshake
+stays the only key, so every media byte is end-to-end encrypted exactly
+like text. Trade-off: media rides the TCP connection, so latency is a bit
+higher than an ideal UDP path — acceptable for 1:1 chat calls, and it
+keeps the locked crypto stack intact. (An earlier attempt to pull in
+WebRTC/aiortc was abandoned for this reason; the attempt is preserved in
+a local git stash, not in the history.)
+
+- [ ] **Audio layer**: microphone capture → Opus encode; decode →
+      playback, as a standalone module with a headless unit test.
+- [ ] **Voice call lifecycle**: `media_offer` / `media_answer`
+      signaling, in-call UI (mute, hang up), connected/disconnected
+      states, and explicit microphone permission before capture starts.
+- [ ] **Video after voice is stable**: camera permission, frame capture,
+      an efficient codec carried the same way, and rendering. Screen
+      share reuses the same media path (`screen_share_*` messages are
+      already scaffolded). Call controls remain hidden while
+      disconnected and are shown disabled with a "not available yet"
+      tooltip until the transport lands.
 
 ## Back burner (recorded, not scheduled)
 
