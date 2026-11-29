@@ -12,6 +12,10 @@ dependencies = [
     "PySide6>=6.6",
     "qrcode>=7",
     "Pillow>=10",
+    # Voice media (Phase 7): PyAV provides the Opus codec (av>=19 for the
+    # current codec API; ships binary wheels for macOS/Windows/Linux).
+    "av>=19",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
