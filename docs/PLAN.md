@@ -190,8 +190,12 @@ keeps the locked crypto stack intact. (An earlier attempt to pull in
 WebRTC/aiortc was abandoned for this reason; the attempt is preserved in
 a local git stash, not in the history.)
 
-- [ ] **Audio layer**: microphone capture → Opus encode; decode →
-      playback, as a standalone module with a headless unit test.
+- [x] **Audio layer**: `app/core/audio.py` (Opus codec + streaming
+      resampler) and `app/core/audio_io.py` (microphone capture → 20 ms
+      frames; playback with drop-oldest overflow), each with headless unit
+      tests using a fake PortAudio. PyAudio is an optional extra
+      (`pip install .[calls]`); without it the app degrades to "calls
+      unavailable".
 - [ ] **Voice call lifecycle**: `media_offer` / `media_answer`
       signaling, in-call UI (mute, hang up), connected/disconnected
       states, and explicit microphone permission before capture starts.

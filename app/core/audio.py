@@ -53,6 +53,47 @@ def _frame_to_pcm(frame: av.AudioFrame) -> np.ndarray:
     return arr.astype("<i2")
 
 
+class Resampler:
+    """Streaming s16 mono resampler to a fixed target rate.
+
+    One instance is used for one direction of a live stream (e.g. mic
+    capture, or playback), so its internal state is not shared across
+    independent streams. Feed chunks continuously; call ``flush`` when the
+    stream ends to return the trailing samples.
+    """
+
+    def __init__(self, target_rate: int = SAMPLE_RATE) -> None:
+        self._target_rate = target_rate
+        self._by_src: dict[int, av.AudioResampler] = {}
+
+    def resample(self, pcm: bytes, src_rate: int) -> bytes:
+        """Resample a chunk of s16 mono PCM from ``src_rate``; returns
+        however many samples have been produced so far (may be empty)."""
+        if src_rate == self._target_rate or not pcm:
+            return pcm
+        rs = self._by_src.get(src_rate)
+        if rs is None:
+            rs = av.AudioResampler(format="s16", layout="mono", rate=self._target_rate)
+            self._by_src[src_rate] = rs
+        frame = _pcm_to_frame(pcm, src_rate)
+        out = list(rs.resample(frame))  # no flush: keep state for the next chunk
+        if not out:
+            return b""
+        return np.concatenate([_frame_to_pcm(f) for f in out]).tobytes()
+
+    def flush(self, src_rate: int) -> bytes:
+        """Return any trailing resampled samples for ``src_rate``."""
+        if src_rate == self._target_rate:
+            return b""
+        rs = self._by_src.get(src_rate)
+        if rs is None:
+            return b""
+        out = list(rs.resample(None))
+        if not out:
+            return b""
+        return np.concatenate([_frame_to_pcm(f) for f in out]).tobytes()
+
+
 class OpusCodec:
     """Encode/decode 48 kHz mono s16 PCM to/from Opus packets.
 
@@ -75,7 +116,15 @@ class OpusCodec:
         self._dec.layout = "mono"
         self._dec.open()
         self._pts = 0  # running sample position for encoder timestamps
-        self._resamplers: dict[int, av.AudioResampler] = {}
+        self._resampler = Resampler(sample_rate)
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def frame_bytes(self) -> int:
+        return FRAME_BYTES
 
     # -- encode ---------------------------------------------------------
     def encode_frame(self, pcm: bytes) -> bytes:
@@ -112,35 +161,10 @@ class OpusCodec:
 
     # -- resample -------------------------------------------------------
     def resample(self, pcm: bytes, src_rate: int) -> bytes:
-        """Streaming resample of s16 mono PCM from ``src_rate`` to the codec rate.
-
-        Used by the capture adapter when the microphone's native rate is not
-        48 kHz (e.g. 44.1 kHz). The resampler state is kept across calls so a
-        live loop can feed it 20 ms chunks continuously; it returns however
-        many samples it has produced so far. The caller accumulates the
-        returned PCM and slices it into full 20 ms frames. (When the source
-        rate equals the codec rate the bytes are returned unchanged.)
-        """
-        if src_rate == self._sample_rate:
-            return pcm
-        rs = self._resamplers.get(src_rate)
-        if rs is None:
-            rs = av.AudioResampler(format="s16", layout="mono", rate=self._sample_rate)
-            self._resamplers[src_rate] = rs
-        frame = _pcm_to_frame(pcm, src_rate)
-        out = list(rs.resample(frame))  # no flush: keep state for the next chunk
-        if not out:
-            return b""
-        return np.concatenate([_frame_to_pcm(f) for f in out]).tobytes()
+        """Streaming resample of s16 mono PCM from ``src_rate`` to the codec
+        rate (see :class:`Resampler`)."""
+        return self._resampler.resample(pcm, src_rate)
 
     def flush_resampler(self, src_rate: int) -> bytes:
-        """Flush a streaming resampler, returning any trailing samples."""
-        if src_rate == self._sample_rate:
-            return b""
-        rs = self._resamplers.get(src_rate)
-        if rs is None:
-            return b""
-        out = list(rs.resample(None))
-        if not out:
-            return b""
-        return np.concatenate([_frame_to_pcm(f) for f in out]).tobytes()
+        """Flush the streaming resampler, returning any trailing samples."""
+        return self._resampler.flush(src_rate)

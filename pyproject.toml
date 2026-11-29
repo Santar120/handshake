@@ -22,6 +22,14 @@ dependencies = [
 dev = [
     "pytest>=8",
 ]
+# Voice calls (Phase 7): PyAudio captures the microphone and plays back audio.
+# It needs a PortAudio C library — Windows wheels bundle it, but macOS/Linux
+# must install PortAudio first (brew install portaudio / apt install
+# libportaudio2). The core app installs and runs everywhere *without* this
+# extra and degrades to "calls unavailable"; `pip install .[calls]` enables it.
+calls = [
+    "PyAudio>=0.2.14",
+]
 
 [project.scripts]
 handshake = "app.main:main"
