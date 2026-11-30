@@ -284,6 +284,40 @@ a local git stash, not in the history.)
   earns its keep for *ongoing* two-way sync (Phase 3) when both
   devices are behind NAT.
 
+#### Refinement: friend-group relays (shared availability + auto discovery)
+
+Because a relay already publishes only *availability* metadata (who is
+online and where to connect), it is a natural carrier for a small amount
+of **friend-group discovery**:
+
+- **See each other.** Members of a shared friend group can learn that
+  *other* group members are reachable — even peers they do not directly
+  contact — via the group's availability channel. This is presence only;
+  it never exposes message content, history, or file metadata.
+- **Auto relay discovery.** If *any* one member of the group runs a
+  relay, that relay becomes automatically available to the whole group
+  (subject to the owner's sharing rules). This solves the "everyone is
+  behind NAT" case with zero manual setup: your app dials the group
+  relay, and it brokers the connection to your friend.
+- **Opt-in, per-friend.** Sharing your presence and your relay with a
+  given contact is an explicit, revocable consent (mirroring the
+  "allow relaying" / "allow delivery" split above). By default a relay
+  shares nothing about its owner's other contacts; you choose which
+  friends may see you and route through you. This keeps your social
+  graph private from anyone who is not explicitly let in.
+- **Trust stays pairwise.** Being *visible* in a friend group is not the
+  same as being a *trusted contact*. Group presence/relay availability
+  never grants the ability to read your messages or access your
+  partitions; it only lets a peer *attempt* a direct connection, which
+  still goes through the normal identity handshake and your per-peer
+  consent. A compromised or hostile group member can see that you are
+  online and where, but nothing more.
+- **Data minimization.** The availability record should carry the minimum
+  needed to connect (public key, a short-lived relay address, and a
+  nonce/rotation) and should expire or rotate on a short TTL so a stale
+  entry cannot be used to pin a peer's location long after they go
+  offline.
+
 ### Future per-chat settings
 
 - Extend the existing right-click → Chat settings… dialog with transfer mode,
