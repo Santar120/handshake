@@ -55,16 +55,18 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   qrcode, Pillow, and for Phase 7 media **`av>=19` + `numpy>=1.26`**
   (Opus audio *and* VP8 video encode/decode; both ship binary wheels for
   macOS/Windows/Linux — libvpx is present on every platform, which is why
-  we use VP8, not H.264). Two **optional extras**: `pip install .[calls]`
+  we use VP8, not H.264). Three **optional extras**: `pip install .[calls]`
   (PyAudio — needs the PortAudio C library on macOS/Linux; Windows wheels
-  bundle it) and `pip install .[video]` (opencv-python — binary wheels, no
-  C library). Installed in the venv: PySide6 6.12.0, cryptography 50.0.2,
-  argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0, pytest 9.2.0, shiboken6
-  6.12.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14, opencv-python 5.1.0.95.
+  bundle it), `pip install .[video]` (opencv-python — binary wheels, no
+  C library), and `pip install .[screen]` (mss — pure-Python wrapper over
+  the native screen-capture API, no C library). Installed in the venv:
+  PySide6 6.12.0, cryptography 50.0.2, argon2-cffi 25.1.0, qrcode 8.2,
+  Pillow 13.0.0, pytest 9.2.0, shiboken6 6.12.0, av 19.0.2, numpy 2.5.5,
+  pyaudio 0.2.14, opencv-python 5.1.0.95, mss 10.2.0.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
   attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
   NOT to use aiortc — the audio path is ours, not a media stack.
-- Tests: **31 files, 243 tests, ALL GREEN** (verified 2026-11-30). Run:
+- Tests: **32 files, 256 tests, ALL GREEN** (verified 2026-11-30). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)

@@ -214,9 +214,10 @@ a local git stash, not in the history.)
       microphone-permission prompt (the explicit permission on
       macOS/Windows; macOS offers no pre-check API) never freezes the
       window. A dropped connection tears the call down (`drop_call`).
-- [ ] **Video after voice is stable** (in progress — media rides the same
-      encrypted channel as voice; VP8 chosen over H.264 because PyAV's
-      binary wheels ship libvpx on every platform):
+- [x] **Video after voice is stable** (done — media rides the same encrypted
+      channel as voice; VP8 chosen over H.264 because PyAV's binary wheels
+      ship libvpx on every platform). All four sub-steps landed (codec,
+      capture, signaling, UI):
       - [x] **Video codec**: `app/core/video.py` — VP8 at 320×180 @ 10 fps,
             ~512 kbps (a 1:1 call, not a stream; packets are a few hundred
             bytes to a few KB, far under the frame limit). Cold-decoder
@@ -252,10 +253,29 @@ a local git stash, not in the history.)
             tooltip pattern as the Voice button) and offers every media the
             machine can do. Verified headless, including a red-frame render
             check of the pane pixmap.
-      Screen share reuses the same media path (`screen_share_*` messages
-      are already scaffolded). The Screen-share button stays hidden while
-      disconnected and disabled with a "not available yet" tooltip until it
-      lands.
+- [ ] **Screen share** (in progress — reuses the same media path; the
+      `screen_share_*` messages are already scaffolded) and the same VP8
+      codec + `VideoSink` transport:
+      - [x] **Screen capture layer**: `app/core/screen.py` — a
+            `ScreenCapture` thread grabs the local screen via `mss` (the
+            native screen API on macOS/Windows/Linux), fits it into a bounded
+            streaming size (≤1280×720, aspect-preserving, never upscales),
+            converts to RGB with Pillow, and feeds raw bytes to a callback.
+            The streaming size is negotiated at `start()` and exposed so the
+            codec can be built to match. `mss` is an optional extra
+            (`pip install .[screen]`, pure-Python, no C library); without it
+            the app degrades to "screen sharing unavailable". A raised grab
+            (display dropped, screen locked) degrades cleanly via `on_error`.
+      - [ ] **Screen-share signaling**: wire the scaffolded
+            `screen_share_config`/`start`/`stop` media actions into `AppCore`
+            so a peer can request, accept, decline, and stop a screen share.
+      - [ ] **Screen frame transport**: encode captured frames with the
+            (custom-sized) `Vp8Codec` and stream them as `media` envelopes;
+            decode into a `VideoSink` on the receiver.
+      - [ ] **Screen-share UI**: show the peer's shared screen in a pane,
+            plus a "Share my screen" control and enablement tied to the `mss`
+            backend. The Screen-share button stays hidden while disconnected
+            and disabled with a "not available yet" tooltip until it lands.
 
 ## Back burner (recorded, not scheduled)
 

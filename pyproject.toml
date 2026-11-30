@@ -36,6 +36,14 @@ calls = [
 video = [
     "opencv-python>=4.8",
 ]
+# Screen sharing (Phase 7): mss provides native screen capture on
+# macOS/Windows/Linux (pure-Python wrapper, no C library to install). The
+# resize uses Pillow and the encode uses av — both core dependencies. The
+# app degrades to "screen sharing unavailable" without it;
+# `pip install .[screen]` enables it.
+screen = [
+    "mss>=9.0",
+]
 
 [project.scripts]
 handshake = "app.main:main"

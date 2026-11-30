@@ -48,6 +48,23 @@ On first video call the OS may show a camera-permission prompt (macOS:
 System Settings → Privacy & Security → Camera). Without the extra, the app
 runs normally and the video button reports that video is unavailable.
 
+### Optional: screen sharing
+
+Screen sharing uses [mss](https://pypi.org/project/mss/), a small
+pure-Python package that wraps each OS's native screen-capture API —
+**no C library to install** — and is a separate optional extra; enable it
+with `pip install .[screen]`.
+
+```bash
+.venv/bin/pip install ".[screen]"
+```
+
+On the first screen share the OS asks for **screen-recording permission**
+(macOS: System Settings → Privacy & Security → Screen Recording, then the
+app must be restarted; Windows: a one-time consent prompt; Linux: granted
+by default in most sessions). Without the extra, the app runs normally and
+the screen-share control reports that screen sharing is unavailable.
+
 ## First launch (onboarding)
 
 1. Set a PIN (6–8 digits) — or skip it (the app warns that your identity
