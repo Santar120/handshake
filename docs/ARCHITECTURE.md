@@ -81,7 +81,7 @@ Rules that keep the layers honest:
 | `handshake.py` | The HELLO / HELLO_ACK exchange (PROTOCOL.md §4–5): build/verify signed hellos, reject reasons, and `derive_session` → (session key, key check, two nonce prefixes). Symmetric — works whether A dials B or B dials A. |
 | `channel.py` | `EncryptedChannel` — ChaCha20-Poly1305 framing with per-direction monotonic counters (PROTOCOL.md §6). Enforces in-order frames (replay/reorder protection within a session). |
 | `frames.py` | Length-prefixed frame codec (`FrameReader`) and the HELLO / HELLO_REJECT wire messages. |
-| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (`text` / `typing` / `control` / `media` / `sync_state`), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes cover liveness (`ping`/`pong`), lifecycle (`connect`/`disconnect`/`rotate`), mirroring (`mirror`, `mirror_request`, `sync_request`/`sync_event`/`sync_ack`/`sync_done`), direct file transfers (`file_offer`/`accept`/`reject`/`chunk`/`complete`/`error`/`resume`), and Partition listing/retrieval (`partition_*`). Media subtypes carry voice calls (Phase 7, active): `offer`/`answer`/`reject`/`hangup`/`data` (base64 Opus + mute + seq_offset) plus `screen_share_*` (scaffolded). Voice `offer`/`answer` carry an explicit `action` + a versioned `profile`, not SDP. |
+| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (`text` / `typing` / `control` / `media` / `sync_state`), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes cover liveness (`ping`/`pong`), lifecycle (`connect`/`disconnect`/`rotate`), mirroring (`mirror`, `mirror_request`, `sync_request`/`sync_event`/`sync_ack`/`sync_done`), direct file transfers (`file_offer`/`accept`/`reject`/`chunk`/`complete`/`error`/`resume`), and Partition listing/retrieval (`partition_*`). Media subtypes carry calls (Phase 7, active): `offer`/`answer` (versioned `profile` + a `types`/`profiles` list/map, not SDP) / `reject` (reason) / `hangup` / `data` (base64 Opus + mute + seq_offset) / `video` (base64 VP8 + seq_offset) plus `screen_share_*` (scaffolded). `media_env_types`/`media_env_profiles` normalise the legacy single-`type` form. |
 | `states.py` | The connection state machine: `DISCONNECTED → CONNECTING → HANDSHAKE → CONNECTED → CLOSING → DISCONNECTED`. |
 
 ### app/net
@@ -274,25 +274,33 @@ caller thread and schedule via `_submit` (never wait from the loop thread,
 so nothing deadlocks). The microphone callback sends via the blocking
 `_run` — safe because it runs on the capture thread, never the loop.
 
-### Video call (Phase 7 — in progress)
+### Video call (Phase 7 — signaling done, UI next)
 
-The video path mirrors the voice path exactly: `Vp8Codec` + `Camera`/
-`VideoSink` are the media layer (both already in place, headless-tested);
-signaling and UI follow. Video rides the same `media` envelopes: the offer
-will carry the media types a peer will actually stream (so a voice-only peer
-and a video-capable peer can still pair), and video packets travel as a new
-media action with a per-call frame sequence number (the decoder's small
-delay is bounded, and the remote renders whatever the sink holds last).
-Camera and sink setup run on worker threads like the mic/speaker, and the
-same "no camera" graceful degradation applies as "no PortAudio" does for
-voice.
+The video path mirrors the voice path: `Vp8Codec` + `Camera`/`VideoSink`
+are the media layer, and signaling rides the same `media` envelopes.
+`offer`/`answer` now carry a `types` list + `profiles` map (the legacy
+single `type`/`profile` stays as the primary field, so voice-only peers
+keep working). The caller offers every media it has backends for; the
+callee accepts all offered types and starts each **independently** on a
+worker thread — a dead camera drops the video leg but keeps voice, a
+missing mic drops voice but keeps video, and only when *nothing* starts
+does the callee reject (`no-audio` / `no-video` / `no-media`). The caller
+trims to the media the answer lists, stopping the dropped leg on a worker
+thread and emitting `call_video_changed` so the UI can hide its preview.
+Video packets travel as a `media` `video` action (base64 VP8 +
+`seq_offset`); the loop thread decodes into the sink and drops stale
+frames (`seq_offset` ≤ last delivered). Camera and sink setup/teardown
+run on worker threads like the mic/speaker (a `stop()` joins the capture
+thread), and `Camera.start()` opens the device synchronously on that
+worker so the OS permission prompt can't stall the UI. Only the in-call
+video UI (preview panes + Video button) remains before screen share.
 
 ## Where things connect (the seams)
 
 | Seam | Mechanism |
 | --- | --- |
 | UI → AppCore | Direct method calls (`send_text`, `connect`, …). Safe: they just submit coroutines to the loop. |
-| AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`, `call_state_changed`. Emitted from the loop thread; Qt marshals them to the UI thread. |
+| AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`, `call_state_changed`, `call_video_changed`. Emitted from the loop thread; Qt marshals them to the UI thread. |
 | AppCore → asyncio | `core._run(coro)` = `run_coroutine_threadsafe` + wait. The UI thread blocks briefly; the loop thread does the I/O. `core._submit(coro)` is the fire-and-forget sibling (never waits) — used by voice calls so the UI/loop never block on call setup; mic/speaker setup additionally runs via `asyncio.to_thread` so the OS permission prompt can't stall anything. |
 | net → AppCore | Plain callbacks passed at construction: `on_message`, `on_state`, `on_closed` (wrapped by `Dialer`/`Listener` to add the peer fingerprint). |
 | Vault key → everything | The vault key (from the PIN, or stored) is handed to `Archive` (per-message + sync-outbox AES-GCM), to `PartitionStore` (per-file AES-GCM), and used to encrypt/decrypt identity bundles. It never leaves `app/core`. |

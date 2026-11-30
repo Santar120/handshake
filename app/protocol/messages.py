@@ -50,6 +50,7 @@ CTL_MEDIA_DATA = "data"
 # Voice-call codec profile (no SDP — we carry media ourselves; see PLAN.md
 # Phase 7). "voice" = Opus mono 48 kHz, 20 ms frames.
 MEDIA_VOICE = "voice"
+MEDIA_VIDEO = "video"
 VOICE_PROFILE = "opus/48k/mono/20ms"
 
 # Screen share subtypes
@@ -142,30 +143,40 @@ class Envelope:
     @classmethod
     def media_offer(
         cls, sender: str, seq: int, media_type: str, profile: str,
-        initiator: bool,
+        initiator: bool, *, types: list[str] | None = None,
+        profiles: dict[str, str] | None = None,
     ) -> "Envelope":
-        return cls(
-            type=TYPE_MEDIA,
-            sender=sender,
-            seq=seq,
-            ts=time.time(),
-            payload={"action": "offer", "type": media_type, "profile": profile,
-                     "initiator": initiator},
-        )
+        """Offer a media call. ``type``/``profile`` are the legacy single-media
+        fields (kept so voice-only peers keep working); ``types``/``profiles``
+        are the new multi-media form — the list of media types the caller will
+        stream and the per-type codec profile. When omitted they default to the
+        single legacy media, so an old peer reading this still gets voice."""
+        payload = {"action": "offer", "type": media_type, "profile": profile,
+                   "initiator": initiator}
+        if types is not None:
+            payload["types"] = list(types)
+        if profiles is not None:
+            payload["profiles"] = dict(profiles)
+        return cls(type=TYPE_MEDIA, sender=sender, seq=seq, ts=time.time(),
+                   payload=payload)
 
     @classmethod
     def media_answer(
         cls, sender: str, seq: int, media_type: str, profile: str,
-        initiator: bool,
+        initiator: bool, *, types: list[str] | None = None,
+        profiles: dict[str, str] | None = None,
     ) -> "Envelope":
-        return cls(
-            type=TYPE_MEDIA,
-            sender=sender,
-            seq=seq,
-            ts=time.time(),
-            payload={"action": "answer", "type": media_type, "profile": profile,
-                     "initiator": initiator},
-        )
+        """Answer a media call. Same dual-field shape as :meth:`media_offer`;
+        ``types`` is the subset the callee will actually stream (the
+        intersection of what it was offered and what it can do)."""
+        payload = {"action": "answer", "type": media_type, "profile": profile,
+                   "initiator": initiator}
+        if types is not None:
+            payload["types"] = list(types)
+        if profiles is not None:
+            payload["profiles"] = dict(profiles)
+        return cls(type=TYPE_MEDIA, sender=sender, seq=seq, ts=time.time(),
+                   payload=payload)
 
     @classmethod
     def media_reject(cls, sender: str, seq: int, reason: str) -> "Envelope":
@@ -205,6 +216,24 @@ class Envelope:
         )
 
     @classmethod
+    def media_video(
+        cls, sender: str, seq: int, payload: bytes, *,
+        seq_offset: int = 0,
+    ) -> "Envelope":
+        """One VP8 video packet of a live call, base64-encoded into the
+        envelope. ``seq_offset`` is the sender's per-call frame counter
+        (0-based) so the receiver can drop out-of-order/stale frames. A video
+        frame is a few hundred bytes to a few KB, far under the frame limit."""
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"action": "video", "payload": b64_encode(payload),
+                     "seq_offset": seq_offset},
+        )
+
+    @classmethod
     def screen_share_config(
         cls, sender: str, seq: int, enabled: bool, frame_rate: str, bitrate_tier: str
     ) -> "Envelope":
@@ -240,3 +269,27 @@ class Envelope:
             ts=time.time(),
             payload={"type": "screen_share_stop"},
         )
+
+
+# -- media-envelope readers -------------------------------------------------
+def media_env_types(env: Envelope) -> list[str]:
+    """The media types an offer/answer envelope carries. New peers send a
+    ``types`` list; a voice-only (legacy) peer sends a single ``type`` —
+    which we normalise to a one-element list."""
+    types = env.payload.get("types")
+    if types:
+        return [t for t in types if t in (MEDIA_VOICE, MEDIA_VIDEO)]
+    t = env.payload.get("type")
+    return [t] if t in (MEDIA_VOICE, MEDIA_VIDEO) else []
+
+
+def media_env_profiles(env: Envelope) -> dict[str, str]:
+    """The per-type codec profiles an offer/answer envelope carries (new
+    ``profiles`` map, else the legacy single ``type``/``profile`` pair)."""
+    profiles = env.payload.get("profiles")
+    if profiles:
+        return {t: str(p) for t, p in profiles.items()}
+    t = env.payload.get("type")
+    if t and env.payload.get("profile"):
+        return {t: str(env.payload["profile"])}
+    return {}

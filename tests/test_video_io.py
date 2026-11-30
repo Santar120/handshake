@@ -82,7 +82,7 @@ def test_camera_feeds_rgb_frames():
             got_enough.set()
 
     cam = Camera(on_frame, cv=cv, fps=200)
-    cam.start()
+    assert cam.start() is True
     assert got_enough.wait(5), f"only got {len(frames)} frames"
     cam.stop()
 
@@ -100,8 +100,9 @@ def test_camera_feeds_rgb_frames():
 def test_camera_no_device_reports_error():
     errors: list[str] = []
     cam = Camera(lambda f: None, cv=_fake_cv(opened=False), on_error=errors.append)
-    cam.start()
-    assert _wait(lambda: cam.error is not None), "no error surfaced"
+    # start() opens synchronously: a missing device fails immediately.
+    assert cam.start() is False
+    assert cam.error is not None
     assert "no camera" in cam.error
     assert errors and "no camera" in errors[0]
     cam.stop()
@@ -117,19 +118,38 @@ def test_camera_drop_reports_error():
         on_error=lambda e: errors.append(e),
         fps=200,
     )
-    cam.start()
+    assert cam.start() is True  # opens fine, then drops mid-stream
     assert _wait(lambda: cam.error is not None), "read failure not surfaced"
     assert cam.error == "camera read failed"
     assert len(frames) == 2
     assert errors == ["camera read failed"]
     assert not cam.running
+    cam.stop()
+
+
+def test_camera_no_backend_reports_error():
+    # The video backend (OpenCV) itself is missing: start() fails synchronously
+    # and never spawns a thread.
+    errors: list[str] = []
+
+    class _NoCV:
+        class VideoCapture:
+            def __init__(self, *a, **k):
+                raise RuntimeError("No module named 'cv2'")
+
+    cam = Camera(lambda f: None, cv=_NoCV(), on_error=errors.append)
+    assert cam.start() is False
+    assert cam.error is not None
+    assert "backend unavailable" in cam.error
+    assert errors
+    cam.stop()
 
 
 def test_start_is_idempotent():
     cam = Camera(lambda f: None, cv=_fake_cv(), fps=10)
-    cam.start()
+    assert cam.start() is True
     t1 = cam._thread
-    cam.start()
+    assert cam.start() is True  # second call is a no-op, still "open"
     assert cam._thread is t1
     cam.stop()
 

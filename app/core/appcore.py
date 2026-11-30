@@ -71,7 +71,10 @@ from ..protocol.messages import (
     TYPE_TEXT,
     Envelope,
     MEDIA_VOICE,
+    MEDIA_VIDEO,
     VOICE_PROFILE,
+    media_env_profiles,
+    media_env_types,
 )
 from ..protocol.states import ConnState
 
@@ -80,6 +83,28 @@ log = logging.getLogger(__name__)
 MAX_DIRECT_FILE_BYTES = 100 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 MAX_PENDING_FILE_OFFERS = 8
+
+# Video-call codec profile (Phase 7, video): VP8 at a deliberately small
+# 320×180 @ 10 fps, ~512 kbps — a face-to-face chat call, not a video stream.
+VIDEO_PROFILE = "vp8/320x180@10fps/512k"
+
+# Per-type codec profiles advertised in media offer/answer envelopes.
+_MEDIA_PROFILES = {MEDIA_VOICE: VOICE_PROFILE, MEDIA_VIDEO: VIDEO_PROFILE}
+
+
+def _profiles_for(media: list[str]) -> dict[str, str]:
+    """The codec profile for each media type in ``media`` (skipping any we
+    don't have a profile for)."""
+    return {t: _MEDIA_PROFILES[t] for t in media if t in _MEDIA_PROFILES}
+
+
+def _primary_media(media: list[str]) -> str:
+    """The legacy single ``type`` field: voice if offered, else the first
+    type present (used only so a voice-only peer reading the old field
+    still gets a sensible default)."""
+    if MEDIA_VOICE in media:
+        return MEDIA_VOICE
+    return media[0] if media else MEDIA_VOICE
 
 
 def _shared_state_signing_bytes(message: dict) -> bytes:
@@ -144,6 +169,10 @@ class AppCore(QObject):
     # Voice calls (Phase 7). call_state_changed: (peer_fp_display, state)
     # where state is one of "offered" / "in_call" / "ended".
     call_state_changed = Signal(str, str)
+    # Video calls (Phase 7). call_video_changed: (peer_fp_display, on) —
+    # emitted when video is trimmed off a live call (or the call ends), so
+    # the UI can grey out / hide the video pane without a state change.
+    call_video_changed = Signal(str, bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -180,14 +209,21 @@ class AppCore(QObject):
         self._mirror_setup_signing_key: bytes | None = None
         self._mirror_setup_primary_host: str | None = None
         self._mirror_setup_primary_port: int | None = None
-        # Active voice calls, keyed by peer fingerprint display. Value is a
-        # small dict: {"state": ..., "initiator": bool, "muted": bool,
+        # Active calls, keyed by peer fingerprint display. Value is a small
+        # dict: {"state": ..., "initiator": bool, "muted": bool,
         # "codec": OpusCodec|None, "mic": Microphone|None, "speaker":
-        # Speaker|None, "frame_seq": int}. Only one call per peer at a time.
+        # Speaker|None, "frame_seq": int, "media": [..],
+        # "vcodec": Vp8Codec|None, "camera": Camera|None, "vsink":
+        # VideoSink|None, "video_seq": int}. Only one call per peer at a
+        # time; "media" is the negotiated list of media types carried (a
+        # subset of ["voice", "video"]).
         self._calls: dict[str, dict] = {}
         # The audio backend module (default: the real audio_io). Injectable so
         # tests can substitute a fake that never touches real hardware.
         self._audio_mod = None
+        # The video backend module (default: the real video_io). Injectable so
+        # tests can substitute a fake camera/sink that never touches a webcam.
+        self._video_mod = None
         self._mirror_sync_task: asyncio.Task | None = None
         self._mirror_sync_requested = False
         self._mirror_sync_connect_all = False
@@ -862,13 +898,58 @@ class AppCore(QObject):
             self._audio_mod = audio_io
         return self._audio_mod
 
+    def _video(self):
+        """Return the video backend module (real ``video_io`` or an injected
+        fake). Imported lazily so the app loads even when OpenCV is absent."""
+        if self._video_mod is None:
+            from . import video_io
+
+            self._video_mod = video_io
+        return self._video_mod
+
     def _media_call_available(self) -> bool:
         """True when the audio backend reports an available PyAudio device."""
         return self._audio().is_available()
 
+    def _video_available(self) -> bool:
+        """True when the video backend (OpenCV) is importable."""
+        return self._video().is_available()
+
     def voice_available(self) -> bool:
         """Public: can this device do voice calls (PyAudio present)?"""
         return self._media_call_available()
+
+    def video_available(self) -> bool:
+        """Public: can this device do video calls (OpenCV present)?"""
+        return self._video_available()
+
+    def call_video_on(self, fp: str) -> bool:
+        """Public: is video streaming in the call with ``fp`` (either way)?"""
+        call = self._calls.get(fp)
+        return bool(call and MEDIA_VIDEO in call.get("media", []))
+
+    def call_media(self, fp: str) -> list[str]:
+        """Public: the media types negotiated for the call with ``fp``
+        (e.g. ["voice"], ["video"], ["voice", "video"]); empty if no call."""
+        call = self._calls.get(fp)
+        return list(call["media"]) if call else []
+
+    def call_video_sink(self, fp: str):
+        """Public: the call's remote-frame sink (for the UI's video pane),
+        or None when the call has no video side."""
+        call = self._calls.get(fp)
+        if call is None or MEDIA_VIDEO not in call.get("media", []):
+            return None
+        return call.get("vsink")
+
+    def _media_types_available(self) -> list[str]:
+        """The media types this device can currently offer (voice/video)."""
+        types = []
+        if self._media_call_available():
+            types.append(MEDIA_VOICE)
+        if self._video_available():
+            types.append(MEDIA_VIDEO)
+        return types
 
     def call_state(self, fp: str) -> str | None:
         """Public: current call state for ``fp`` (or None if no call)."""
@@ -885,23 +966,80 @@ class AppCore(QObject):
 
         Safe from any thread (UI, loop, or worker): it only schedules.
         (The blocking ``_run`` must never be awaited from the loop thread —
-        that would deadlock the loop on itself.)
+        that would deadlock the loop on itself.) Any exception a submitted
+        coroutine raises is logged, so a bug here can never fail a call
+        (or a mirror sync, etc.) *silently*.
         """
         if self._loop is None:
             coro.close()
             raise RuntimeError("AppCore not started")
-        asyncio.run_coroutine_threadsafe(coro, self._loop)
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
 
-    def _start_call(self, fp: str, *, initiator: bool, state: str) -> bool:
+        def _log_failure(f) -> None:
+            try:
+                exc = f.exception()
+            except Exception:
+                return  # cancelled or not yet finished
+            if exc is not None:
+                log.exception("submitted coroutine failed: %r", exc)
+
+        fut.add_done_callback(_log_failure)
+
+    def _start_call(self, fp: str, *, initiator: bool, state: str,
+                    media: list[str]) -> bool:
         """Bring up capture/playback for a call with ``fp`` in ``state``.
 
-        Returns True on success (and does not emit — the caller decides the
-        signal). Idempotent per peer. Fails (cleaning up) when the audio
-        backend or a device is unavailable. May trigger the OS microphone
-        permission prompt, so it should run on a worker thread, not the UI.
+        ``media`` is the negotiated list of media types (a subset of
+        ["voice", "video"]) this call will carry. Returns True on success
+        (and does not emit — the caller decides the signal). Idempotent per
+        peer. Fails (cleaning up) when a required backend/device is
+        unavailable; a video-only failure is *downgraded* to the remaining
+        media rather than failing the call (a missing camera shouldn't kill
+        a voice call). May trigger the OS microphone/camera permission
+        prompt, so it should run on a worker thread, not the UI.
         """
         if self._calls.get(fp) is not None:
             return True
+        media = [m for m in media if m in (MEDIA_VOICE, MEDIA_VIDEO)]
+        call: dict[str, Any] = {
+            "state": state,
+            "initiator": initiator,
+            "muted": False,
+            "media": list(media),
+            "frame_seq": 0,
+            "video_seq": 0,
+            "video_seq_rx": -1,
+            "codec": None,
+            "mic": None,
+            "speaker": None,
+            "vcodec": None,
+            "camera": None,
+            "vsink": None,
+        }
+        # Each media type starts independently and degrades on failure: a
+        # dead camera never kills a voice call, and a missing PyAudio never
+        # kills a video call. Only when NOTHING starts do we fail outright.
+        failed: list[str] = []
+        if MEDIA_VOICE in media and not self._start_voice(call):
+            failed.append(MEDIA_VOICE)
+        if MEDIA_VIDEO in media and not self._start_video(call):
+            failed.append(MEDIA_VIDEO)
+        if failed:
+            call["media"] = [m for m in media if m not in failed]
+            if not call["media"]:
+                self._teardown_call(call)
+                return False
+        self._calls[fp] = call
+        return True
+
+    def _start_voice(self, call: dict) -> bool:
+        """Start this call's voice side (OpusCodec + mic + speaker).
+
+        Runs on a worker thread (called from ``_start_call``); may trigger
+        the OS microphone-permission prompt. On failure, tears the voice
+        side down and returns False — the call itself can continue
+        video-only.
+        """
         audio = self._audio()
         from .audio import OpusCodec
 
@@ -916,37 +1054,120 @@ class AppCore(QObject):
             speaker.stop()
             self.error.emit(f"voice call unavailable: {exc}")
             return False
-        self._calls[fp] = {
-            "state": state,
-            "initiator": initiator,
-            "muted": False,
-            "codec": codec,
-            "mic": mic,
-            "speaker": speaker,
-            "frame_seq": 0,
-        }
+        call["codec"], call["mic"], call["speaker"] = codec, mic, speaker
         return True
+
+    def _start_video(self, call: dict) -> bool:
+        """Start this call's video side (Vp8Codec + camera + sink).
+
+        Runs on a worker thread (called from ``_start_call``); may trigger
+        the OS camera-permission prompt. On failure, tears the video side
+        down and returns False — the call itself can continue without it.
+        """
+        # Never raise: any failure here just means "no video on this call"
+        # (the call itself can continue voice-only). Wrap the whole setup so
+        # a construction error or a dead camera degrades cleanly.
+        try:
+            from .video import Vp8Codec
+
+            vcodec = Vp8Codec()
+            sink = self._video().VideoSink()
+            camera = self._video().Camera(
+                self._on_video_frame,
+                on_error=lambda reason: sink.set_frozen(True),
+            )
+            call["vcodec"], call["vsink"], call["camera"] = vcodec, sink, camera
+            opened = camera.start()  # opens synchronously (worker thread)
+        except Exception as exc:
+            self._stop_video(call)
+            self.error.emit(f"video unavailable: {exc}")
+            return False
+        if not opened:
+            # No camera (or it just dropped): freeze the sink and tear the
+            # video side down. The call itself can continue without it.
+            sink.set_frozen(True)
+            self._stop_video(call)
+            self.error.emit(f"video unavailable: {getattr(camera, 'error', None)}")
+            return False
+        sink.set_frozen(False)
+        return True
+
+    def _stop_voice(self, call: dict) -> None:
+        """Tear down this call's voice side (idempotent). NOTE: the mic stop
+        joins its capture thread — only call from a worker thread (or when
+        the mic is already stopped); setting call["mic"] = None from the loop
+        thread first is what makes in-flight callbacks no-ops."""
+        mic = call.get("mic")
+        if mic is not None:
+            try:
+                mic.stop()
+            except Exception:
+                pass
+            call["mic"] = None
+        speaker = call.get("speaker")
+        if speaker is not None:
+            try:
+                speaker.stop()
+            except Exception:
+                pass
+            call["speaker"] = None
+        call["codec"] = None
+
+    def _stop_video(self, call: dict) -> None:
+        """Tear down this call's video side (idempotent). NOTE: the camera
+        stop joins its capture thread — only call from a worker thread;
+        dropping "video" from call["media"] first is what makes in-flight
+        camera callbacks no-ops."""
+        camera = call.get("camera")
+        if camera is not None:
+            try:
+                camera.stop()
+            except Exception:
+                pass
+            call["camera"] = None
+        sink = call.get("vsink")
+        if sink is not None:
+            sink.set_frozen(True)
+        call["vcodec"] = None
+
+    def _teardown_call(self, call: dict) -> None:
+        """Stop every stream of a call dict (the call is NOT yet in
+        ``_calls`` when used for a failed start)."""
+        self._stop_voice(call)
+        self._stop_video(call)
 
     def _end_call(self, fp: str) -> None:
         call = self._calls.pop(fp, None)
         if call is None:
             return
-        for stopper in (call.get("mic"), call.get("speaker")):
-            if stopper is not None:
-                try:
-                    stopper.stop()
-                except Exception:
-                    pass
+        had_video = MEDIA_VIDEO in call.get("media", [])
+        self._teardown_call(call)
         self.call_state_changed.emit(fp, "ended")
+        if had_video:
+            self.call_video_changed.emit(fp, False)
 
     async def _end_call_task(self, fp: str) -> None:
         """End a call without blocking the loop (stream stop can join)."""
         await asyncio.to_thread(self._end_call, fp)
 
+    async def _teardown_video_task(self, fp: str, call: dict) -> None:
+        """Stop a call's camera on a worker thread. ``Camera.stop()`` joins
+        the capture thread (up to 3 s), which must not happen on the loop or
+        UI thread — the call's "media" list has already been trimmed by the
+        caller, so the camera thread stops sending immediately."""
+        await asyncio.to_thread(self._stop_video, call)
+
+    async def _teardown_voice_task(self, fp: str, call: dict) -> None:
+        """Stop a call's mic/speaker on a worker thread (``Mic.stop()``
+        joins its capture thread — never do that on the loop/UI thread)."""
+        await asyncio.to_thread(self._stop_voice, call)
+
     def _on_call_frame(self, frame: bytes) -> None:
         """Microphone callback (capture thread): encode and send each frame
-        to every live call (audio flows both ways during the call)."""
+        to every live call that carries voice (audio flows both ways)."""
         for fp, call in list(self._calls.items()):
+            if MEDIA_VOICE not in call.get("media", []):
+                continue
             if call["state"] in ("calling", "in_call"):
                 self._send_call_frame(fp, call, frame)
 
@@ -958,7 +1179,10 @@ class AppCore(QObject):
             return
         if self.identity is None:
             return
-        packet = call["codec"].encode_frame(frame)
+        codec = call.get("codec")
+        if codec is None:
+            return  # voice trimmed/tearing down concurrently
+        packet = codec.encode_frame(frame)
         env = Envelope.media_data(
             self.identity.fingerprint_display, 0, packet,
             mute=False, seq_offset=call["frame_seq"],
@@ -992,10 +1216,73 @@ class AppCore(QObject):
         if call["speaker"] is not None:
             call["speaker"].write(pcm)
 
+    # -- video frames (Phase 7, video) --------------------------------------
+    def _on_video_frame(self, rgb: Any) -> None:
+        """Camera callback (capture thread): encode and send each frame to
+        every live call that carries video — mirrors ``_on_call_frame``."""
+        for fp, call in list(self._calls.items()):
+            if MEDIA_VIDEO not in call.get("media", []):
+                continue
+            if call["state"] not in ("calling", "in_call"):
+                continue
+            self._send_video_frame(fp, call, rgb)
+
+    def _send_video_frame(self, fp: str, call: dict, rgb: Any) -> None:
+        if self.identity is None or call.get("vcodec") is None:
+            return
+        try:
+            packet = call["vcodec"].encode_frame(rgb)
+        except Exception:
+            return
+        if not packet:
+            return
+        env = Envelope.media_video(
+            self.identity.fingerprint_display, 0, packet,
+            seq_offset=call["video_seq"],
+        )
+        call["video_seq"] += 1
+        conn = self._connection_for(fp)
+        if conn is None:
+            return
+        try:
+            # Runs on the camera thread (never the loop thread), so the
+            # blocking _run is safe here — same as the mic path.
+            self._run(self._send_envelope(conn, env))
+        except Exception:
+            pass
+
+    def _deliver_video_frame(
+        self, fp: str, payload: bytes, seq_offset: int
+    ) -> None:
+        """Decode an incoming VP8 packet into the call's video sink.
+
+        Runs on the loop thread. Stale frames (lower sequence than one
+        already delivered) are dropped; the VP8 decoder's bounded delay
+        means a brief, imperceptible lag at the start of the stream.
+        """
+        call = self._calls.get(fp)
+        if call is None or MEDIA_VIDEO not in call.get("media", []):
+            return
+        last_rx = call.get("video_seq_rx", -1)
+        if seq_offset <= last_rx:
+            return  # out-of-order / replayed frame
+        call["video_seq_rx"] = seq_offset
+        vcodec = call.get("vcodec")
+        sink = call.get("vsink")
+        if vcodec is None or sink is None:
+            return
+        try:
+            rgb = vcodec.decode_packet(payload)
+        except Exception:
+            return
+        if rgb is not None:
+            sink.update(rgb)
+
     # -- async call work (runs on the loop thread) ------------------------
     async def _offer_call(self, fp: str) -> None:
+        media = self._media_types_available()
         ok = await asyncio.to_thread(
-            self._start_call, fp, initiator=True, state="calling"
+            self._start_call, fp, initiator=True, state="calling", media=media
         )
         if not ok:
             return
@@ -1004,9 +1291,15 @@ class AppCore(QObject):
         if conn is None or self.identity is None:
             await self._end_call_task(fp)
             return
+        call = self._calls.get(fp)
+        offered = list(call["media"]) if call else media
         env = Envelope.media_offer(
-            self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
+            self.identity.fingerprint_display, 0,
+            _primary_media(offered),
+            _MEDIA_PROFILES.get(_primary_media(offered), VOICE_PROFILE),
             initiator=True,
+            types=offered,
+            profiles=_profiles_for(offered),
         )
         try:
             await self._send_envelope(conn, env)
@@ -1014,12 +1307,34 @@ class AppCore(QObject):
             await self._end_call_task(fp)
             self.error.emit(f"call offer failed: {exc}")
 
-    async def _incoming_call(self, fp: str) -> None:
+    async def _incoming_call(self, fp: str, env: Envelope) -> None:
+        # The offer branch already checked that at least one offered type is
+        # available here; accept all offered types and let the worker-thread
+        # start degrade (or fail) per type — a camera that dies at start
+        # must NOT turn a working voice call into a reject.
+        offered = media_env_types(env)
+        if not offered:
+            self.send_call_reject(fp, reason="no-media")
+            self.call_state_changed.emit(fp, "ended")
+            return
         ok = await asyncio.to_thread(
-            self._start_call, fp, initiator=False, state="offered"
+            self._start_call, fp, initiator=False, state="offered",
+            media=offered,
         )
         if not ok:
-            self.send_call_reject(fp, reason="no-audio")
+            # A failed start already degraded or tore down; report which of
+            # the offered media we no longer have.
+            still = (self._calls.get(fp) or {}).get("media", [])
+            missing = [m for m in offered if m not in still]
+            if MEDIA_VOICE in missing and MEDIA_VIDEO in missing:
+                reason = "no-media"
+            elif MEDIA_VOICE in missing:
+                reason = "no-audio"
+            elif MEDIA_VIDEO in missing:
+                reason = "no-video"
+            else:
+                reason = "busy"
+            self.send_call_reject(fp, reason=reason)
             self.call_state_changed.emit(fp, "ended")
             return
         self.call_state_changed.emit(fp, "offered")
@@ -1029,9 +1344,15 @@ class AppCore(QObject):
         if call is None or call["state"] != "offered" or self.identity is None:
             return
         call["state"] = "in_call"
+        # Answer with the media we actually started (a subset of the offer).
+        types = list(call["media"])
         env = Envelope.media_answer(
-            self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
+            self.identity.fingerprint_display, 0,
+            _primary_media(types),
+            _MEDIA_PROFILES.get(_primary_media(types), VOICE_PROFILE),
             initiator=call["initiator"],
+            types=types,
+            profiles=_profiles_for(types),
         )
         try:
             await self._send_envelope(conn, env)
@@ -1061,17 +1382,21 @@ class AppCore(QObject):
 
     # -- public (non-blocking) call API for the UI -------------------------
     def send_call_offer(self, fp: str) -> bool:
-        """Initiate a voice call. Returns True when the call is being set up
-        (the UI then follows ``call_state_changed``); False when refused
-        upfront (not connected, already in a call, or no audio backend)."""
+        """Initiate a call. Returns True when the call is being set up (the
+        UI then follows ``call_state_changed``); False when refused upfront
+        (not connected, already in a call, or neither voice nor video
+        backend present)."""
         if self._calls.get(fp) is not None:
             self.error.emit("a call with that peer is already active")
             return False
         if self._connection_for(fp) is None:
             self.error.emit("not connected to that peer")
             return False
-        if not self._media_call_available():
-            self.error.emit("voice calls need PyAudio (pip install .[calls])")
+        if not self._media_types_available():
+            self.error.emit(
+                "calls need the voice extra (pip install .[calls]) and/or "
+                "the video extra (pip install .[video])"
+            )
             return False
         self._submit(self._offer_call(fp))
         return True
@@ -1127,13 +1452,12 @@ class AppCore(QObject):
                 # Already in a call with this peer: reject the duplicate.
                 self.send_call_reject(fp, reason="busy")
                 return
-            if not self._media_call_available():
-                self.send_call_reject(fp, reason="no-audio")
-                self.call_state_changed.emit(fp, "ended")
-                return
-            # Start capture/playback off the loop (worker thread) and emit
-            # "offered" there.
-            self._submit(self._incoming_call(fp))
+            # The caller only offers media it can do, so accept the offer
+            # and let the worker-thread start handle degradation (a camera
+            # that dies at start degrades the call to voice, it does not
+            # kill it). A completely unusable callee rejects inside
+            # _incoming_call.
+            self._submit(self._incoming_call(fp, env))
         elif action == "answer":
             # Caller path: we called, the peer answered -> go live. Do not
             # re-send an answer (send_call_answer is the callee/UI path).
@@ -1142,6 +1466,29 @@ class AppCore(QObject):
                 return  # stale answer (call already ended): ignore
             if call["state"] != "calling":
                 return
+            # Trim to the media the peer will actually stream. The legacy
+            # single-type form (a voice-only peer) means voice only.
+            mine = call["media"]
+            peer = media_env_types(env)
+            if not peer:
+                peer = [env.payload.get("type")]
+                peer = [t for t in peer if t in (MEDIA_VOICE, MEDIA_VIDEO)]
+            trimmed = [m for m in mine if m in peer]
+            if not trimmed:
+                # Malformed answer (no recognisable media): end the call.
+                self._submit(self._end_call_task(fp))
+                return
+            if trimmed != mine:
+                # Drop the trimmed media from the call first so the capture
+                # threads stop sending immediately; the streams themselves
+                # are released on worker threads (stop() joins a thread and
+                # can briefly block — never do that on the loop thread).
+                call["media"] = trimmed
+                if MEDIA_VIDEO in mine and MEDIA_VIDEO not in trimmed:
+                    self._submit(self._teardown_video_task(fp, call))
+                    self.call_video_changed.emit(fp, False)
+                if MEDIA_VOICE in mine and MEDIA_VOICE not in trimmed:
+                    self._submit(self._teardown_voice_task(fp, call))
             call["state"] = "in_call"
             self.call_state_changed.emit(fp, "in_call")
         elif action in ("reject", "hangup"):
@@ -1153,6 +1500,14 @@ class AppCore(QObject):
                 return
             self._deliver_call_frame(
                 fp, payload, muted=bool(env.payload.get("mute"))
+            )
+        elif action == "video":
+            try:
+                payload = b64_decode(env.payload["payload"])
+            except Exception:
+                return
+            self._deliver_video_frame(
+                fp, payload, int(env.payload.get("seq_offset", -1))
             )
 
     async def _send_envelope(self, conn, env: Envelope) -> None:

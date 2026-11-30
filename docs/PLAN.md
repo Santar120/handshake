@@ -229,10 +229,17 @@ a local git stash, not in the history.)
             flag for the UI). OpenCV is an optional extra
             (`pip install .[video]`, binary wheels, no C library); without it
             the app degrades to "video unavailable".
-      - [ ] **Video signaling**: offer/answer carry the media types a peer
-            will actually stream (voice, voice+video), staying compatible
-            with voice-only peers; video packets travel as a new `media`
-            action with a per-call frame sequence number.
+      - [x] **Video signaling**: offer/answer carry the media types a peer
+            will actually stream (voice, voice+video) in new `types`/`profiles`
+            fields while the legacy single `type`/`profile` stays the primary
+            one, so voice-only peers keep working; video packets travel as a
+            new `media` `video` action with a per-call frame sequence number
+            (stale frames dropped). Negotiation degrades gracefully per type —
+            a dead camera drops video but keeps the voice leg, a missing mic
+            drops voice but keeps video, and only a fully failed start rejects
+            (`no-audio` / `no-video` / `no-media`). The caller trims to the
+            media the answer lists. Verified headless: voice+video both ways,
+            every degradation path, legacy peer, and stale-frame drops.
       - [ ] **Video UI**: remote + local preview panes in the call panel
             (timer-throttled), Video button enablement, and a shared
             "you have video" toggle once in a call.

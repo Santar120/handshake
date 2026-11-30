@@ -1,11 +1,13 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-29. Working tree clean, `main` pushed to origin
-> (local and GitHub in sync). Voice calls (Phase 7, steps 1–4) are
-> committed and working; the video foundations (steps 5–6: VP8 codec +
-> camera/display layer) are committed; video signaling + video UI +
-> screen-share are the remaining Phase 7 items.
+> Last updated: 2026-11-30. Working tree clean, `main` pushed to origin
+> (local and GitHub in sync). Voice calls (Phase 7, steps 1–4) and the
+> video foundations (steps 5–6: VP8 codec + camera/display layer) are
+> committed and working; **video signaling + frame transport (step 7) is
+> committed and working** — a call now carries voice, video, or both, with
+> per-media graceful degradation. **The remaining Phase 7 items are the
+> in-call video UI (step 8) and screen share (step 9).**
 
 ## 1. What this project is
 
@@ -18,12 +20,14 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   signed snapshots, revocation), conflict rules, direct file transfers
   (with resume), and per-chat Partitions (quota + retention).
 - **Phase 7 (voice/video calls) is IN PROGRESS.** Media rides the existing
-  encrypted channel (Opus audio in `media` envelopes). **Voice calls are
-  fully working** — codec, mic/speaker, signaling, and the in-call UI are
-  all committed (steps 1–4). **Video foundations are committed** (steps 5–6:
-  VP8 codec + camera capture/display layer, both headless-tested); video
-  signaling, video UI, and screen-share remain — see §6 and the Phase 7
-  section of `docs/PLAN.md`.
+  encrypted channel (Opus audio + VP8 video in `media` envelopes). **Voice
+  calls are fully working** — codec, mic/speaker, signaling, and the
+  in-call UI are all committed (steps 1–4). **Video is working through
+  signaling** (steps 5–7: VP8 codec + camera capture/display + multi-media
+  negotiation with graceful degradation + VP8 frame transport, all
+  headless-tested) — a call can carry voice, video, or both. **The video
+  UI and screen-share remain** — see §6 and the Phase 7 section of
+  `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
@@ -58,7 +62,7 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
   attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
   NOT to use aiortc — the audio path is ours, not a media stack.
-- Tests: **30 files, 225 tests, ALL GREEN** (verified 2026-11-29). Run:
+- Tests: **31 files, 234 tests, ALL GREEN** (verified 2026-11-30). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)
@@ -115,6 +119,37 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - VP8 has a **small, bounded decode delay** (0–2 frames); the receiver
   renders whatever the sink last held, so the delay is imperceptible at
   10 fps.
+
+### Call-signaling gotchas (learned 2026-11-30, for Phase 7 video)
+
+- **`_submit` (fire-and-forget) used to swallow coroutine exceptions
+  silently** — a `NameError`/`AttributeError` inside `_start_call`
+  vanished and calls just "didn't start". `_submit` now attaches a
+  done-callback that logs any exception. When *debugging* signaling,
+  prefer `fut = asyncio.run_coroutine_threadsafe(b._incoming_call(fp, env),
+  b._loop); fut.result(timeout=15)` to surface it immediately.
+- **Negotiation degrades per media type, not all-or-nothing.** The callee
+  accepts every offered type and starts each independently (camera death
+  must not kill a working voice leg); only a fully failed start rejects,
+  with a reason derived from what's missing (`no-audio`/`no-video`/
+  `no-media`; `busy` if a call is already active). The caller then trims
+  to the answer's `types` and tears down dropped legs **on worker
+  threads** (mic/camera `stop()` joins a thread — never on the loop/UI
+  thread).
+- **`Camera.start()` is synchronous** (opens the device on the calling/
+  worker thread and returns `bool`) — the OS camera-permission prompt can
+  block, so it's always called from a worker thread. `_run` must keep the
+  `self._cap` claim; release happens only via the atomic `_release()`.
+- **Wire format is dual-form for backward compat:** offer/answer carry the
+  legacy single `type`/`profile` (primary = voice if present, else first)
+  **plus** `types`/`profiles`; `media_env_types()` normalizes a legacy
+  envelope (no `types` key) to `[type]`. A hand-crafted legacy envelope in
+  tests must carry the *correct* `sender` or the receiver's mismatch
+  guard drops it.
+- **Testing transient call states races**: with fast fakes the whole
+  offer→reject cycle completes in ms, so `_wait(state == "calling")` can
+  miss the state. Gate on monotonic signals instead (e.g. the reject
+  envelope appearing in the fake conn's `sent` list), then assert.
 
 ## 3. Crypto stack (LOCKED — do not change)
 
@@ -203,13 +238,18 @@ the card's address → `Peer.host`/`port`.
   `mirror_received(str)`, `mirror_requested(str)`,
   `file_offer_received(str,object)`, `file_transfer_updated(str,str,str)`,
   `partition_listing_received(str,object)`, `call_state_changed(str,str)`
-  (Phase 7: peer fp + one of calling/offered/in_call/ended). Voice-call
-  methods (all **non-blocking** — they schedule on the loop via `_submit`,
-  never wait, so the UI/loop never deadlock; mic/speaker setup runs on a
-  worker thread via `asyncio.to_thread` so the OS permission prompt can't
-  freeze anything): `send_call_offer/answer/reject/hangup` (return bool
-  "accepted"), `set_call_mute`, `drop_call` (auto-called on `_on_closed`),
-  plus read-only `voice_available()`, `call_state(fp)`, `call_muted(fp)`.
+  (Phase 7: peer fp + one of calling/offered/in_call/ended), and
+  `call_video_changed(str,bool)` (peer fp + whether that call's video leg
+  is currently on — emitted on start/trim/end so the UI can show/hide the
+  preview panes). Call methods (all **non-blocking** — they schedule on the
+  loop via `_submit`, never wait, so the UI/loop never deadlock; mic/speaker/
+  camera setup runs on worker threads via `asyncio.to_thread` so the OS
+  permission prompt can't freeze anything): `send_call_offer/answer/reject/
+  hangup` (return bool "accepted"), `set_call_mute`, `drop_call` (auto-called
+  on `_on_closed`), plus read-only `voice_available()`, `video_available()`,
+  `call_state(fp)`, `call_muted(fp)`, `call_media(fp)` (the list of media
+  types the call is carrying), `call_video_on(fp)`, and `call_video_sink(fp)`
+  (the remote `VideoSink` for the UI to poll on a timer).
   Incoming `media` envelopes are routed by `_handle_media` and **not**
   re-emitted on `message_received`. Methods: `start/stop`,
   `onboard/unlock/verify_pin`, `add_peer(card_text, host, port, psk)`,
@@ -284,28 +324,24 @@ the card's address → `Peer.host`/`port`.
 ## 5. Git history (newest first — top ~16; full log in git)
 
 ```
+8c826de Add VP8 video codec + camera capture layer for video calls (Phase 7, steps 5-6)
+173b68f Wire the in-call UI and make call signaling thread-safe (Phase 7, step 4)
+26ab847 Refresh docs for Phase 7 voice progress (codec, I/O, signaling done)
+a015b49 Add voice-call signaling over the encrypted channel (Phase 7, step 3)
+5cbb6f4 Add microphone capture and speaker playback for voice calls (Phase 7, step 2)
+7f273d3 Add Opus audio codec for voice calls (Phase 7, step 1)
+6f60337 Refresh documentation to match completed Phases 0-6
 b1ead91 Add screen share configuration with frame rate and bitrate controls
 95b4d42 Add video call message infrastructure
 296bc96 Add partition storage, transfer resume, and mirror sync
 c6128d0 Document direct file transfer behavior
 43c8e9e Add recipient-approved direct file transfers
-cea7a22 Polish settings and add per-chat preferences
-250ff4f Make all identity card labels transparent
-51b7591 Tighten collapsed sidebar and identity card styling
-9811ea1 Stack sidebar controls vertically when collapsed
-eafa580 Move identity action into sidebar navigation
-9dcc40a Verify LAN auto-connect end to end
-10fe5d3 Add opt-in LAN presence and auto-connect
-4964d6b Show mirror sync delivery status
-80c7472 Propagate mirror revocations securely
-c8c8332 Add continuous mirror sync and shared state
-8914407 Plan Phase 2b: first-run mirror-a-primary flow with pairing key
-9f446ac Document architecture: component map, key flows, and seams
-... (older: second-device mirror, SQLite archive, UI polish, MVP)
+... (older: settings polish, identity/UI polish, LAN presence, mirror sync,
+     second-device mirror, SQLite archive, MVP)
 ```
 
 `main` is pushed to `origin` and local/remote are in sync (as of
-2026-11-29). **Push after committing** so the public repo doesn't sit
+2026-11-30). **Push after committing** so the public repo doesn't sit
 stale.
 
 ## 6. PENDING WORK — next up (see docs/PLAN.md for the full roadmap)
@@ -350,12 +386,29 @@ stale.
    `.[video]` extra (binary wheels, no C library) and degrades to "video
    unavailable" when absent.
 
-   **Remaining:** (g) **video signaling** — offer/answer carry the media
-   types a peer will stream (so voice-only ↔ video peers still pair),
-   video packets ride a new `media` action with a per-call frame sequence
-   number; then (h) **video UI** (remote + local preview panes, Video
-   button enablement, in-call video toggle); then (i) **screen share** over
-   the same media path. See the Phase 7 section of `docs/PLAN.md`.
+   **Done (committed) — video signaling + frame transport (step 7):**
+   offer/answer carry a `types` list + `profiles` map alongside the legacy
+   single `type`/`profile` (primary field — so voice-only peers keep
+   working; `media_env_types`/`media_env_profiles` normalize both forms).
+   The caller offers every media it has backends for; the callee starts
+   each offered type **independently** and degrades gracefully (dead
+   camera → voice-only call, missing mic → video-only call; only a fully
+   failed start rejects, with reason `no-audio`/`no-video`/`no-media`).
+   The caller trims to the answer's `types` (stopping dropped legs on
+   worker threads, emitting `call_video_changed`). Video packets ride a
+   new `media` `video` action (base64 VP8 + per-call `seq_offset`; stale
+   frames dropped). New accessors: `video_available()`, `call_media(fp)`,
+   `call_video_on(fp)`, `call_video_sink(fp)`. `Camera.start()` became
+   synchronous (opens on the calling worker thread, returns bool).
+   Verified headless: voice+video both ways, every degradation path,
+   legacy voice-only peer, stale-frame drops (7 tests in
+   `tests/test_video_call.py`; suite at 234).
+
+   **Remaining:** (h) **video UI** — remote + local preview panes in the
+   call panel (timer-poll `call_video_sink`), Video button enablement
+   (`video_available`), wiring `call_video_changed` into the ChatView
+   call panel; then (i) **screen share** over the same media path. See
+   the Phase 7 section of `docs/PLAN.md`.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.

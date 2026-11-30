@@ -52,10 +52,13 @@ class Camera:
 
     ``on_frame(rgb)`` is invoked once per frame with an ``(H, W, 3)`` uint8
     ``numpy`` array in RGB order (OpenCV delivers BGR; we convert).
-    ``start()`` is non-blocking: it spawns the capture thread and returns.
-    If no camera can be opened (or it drops mid-call), ``error`` is set and
-    ``on_error`` (if given) is called with the reason — the caller then
-    degrades to voice-only instead of failing the whole call.
+    ``start()`` opens the device **synchronously** on the calling thread
+    (call it from a worker thread — the OS camera-permission prompt can
+    block) and returns True only when the camera is actually open, then
+    spawns the capture thread. If the device can't be opened, or it drops
+    mid-call, ``error`` is set and ``on_error`` (if given) is called with
+    the reason — the caller then degrades to voice-only instead of failing
+    the whole call.
     """
 
     def __init__(
@@ -90,15 +93,38 @@ class Camera:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self) -> None:
-        """Open the camera and start the capture thread (non-blocking)."""
+    def start(self) -> bool:
+        """Open the device (synchronously, on the calling thread) and, if
+        it opens, spawn the capture thread. Returns True only when the
+        camera is open and capturing; False (with ``error``/``on_error`` set)
+        when it can't be opened. Idempotent: a second call is a no-op.
+        """
         with self._lock:
             if self._thread is not None:
-                return
+                return True
+        try:
+            cv = self._cv
+            if cv is None:
+                cv = load_cv()
+                self._cv = cv
+            cap = cv.VideoCapture(self._index)
+        except Exception as e:
+            self._fail(f"video backend unavailable: {e}")
+            return False
+        self._cap = cap
+        if not cap.isOpened():
+            self._fail(f"no camera available (device {self._index})")
+            self._release()
+            return False
+        with self._lock:
+            if self._thread is not None:
+                self._release()  # lost the race; already capturing
+                return True
             self._thread = threading.Thread(
                 target=self._run, name="video-camera", daemon=True
             )
             self._thread.start()
+        return True
 
     def stop(self) -> None:
         """Signal the capture thread to stop, wait for it, release the camera."""
@@ -136,16 +162,8 @@ class Camera:
 
     def _run(self) -> None:
         cv = self._cv
-        if cv is None:
-            try:
-                cv = load_cv()
-            except RuntimeError as e:
-                self._fail(str(e))
-                return
-        cap = cv.VideoCapture(self._index)
-        self._cap = cap
-        if not cap.isOpened():
-            self._fail(f"no camera available (device {self._index})")
+        cap = self._cap  # opened by start(); released via the atomic _release()
+        if cap is None:
             return
         try:
             cap.set(cv.VideoCapture.CAP_PROP_FRAME_WIDTH, self._width)
