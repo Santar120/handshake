@@ -289,3 +289,27 @@ a local git stash, not in the history.)
 - Extend the existing right-click → Chat settings… dialog with transfer mode,
   partition consent, quota, retention, notifications, and other per-peer
   options as those features are implemented.
+
+### Group calls (multi-party voice/video)
+
+- Today every call is strictly 1:1: the call state is keyed by a single
+  peer fingerprint and every media envelope is addressed to one peer. The
+  `group` field on envelopes is text-only; there is no group media path.
+- The two pieces that don't exist yet and must be designed first:
+  - **Group keys.** Every channel key today is derived pairwise from the
+    handshake (X25519 + sorted fingerprints). A group needs a key all
+    members share — e.g. a group creator generates an ephemeral keypair,
+    and the public half is distributed member-by-member over the existing
+    1:1 encrypted channels (membership changes rotate the group key).
+    This keeps "no servers" and reuses the locked crypto stack.
+  - **Topology.** Voice is cheap (20 ms Opus frames): a mesh (each peer
+    streams to every other) works for small groups. Video doesn't scale
+    mesh-style, so prefer a **star/mix-down**: one member (the host)
+    receives every stream, renders the video grid itself, and re-encodes a
+    single VP8 feed per other member (audio can be mixed to a single Opus
+    stream the same way — PyAudio/PyAV can sum PCM).
+- Signaling would move from per-peer offer/answer to a small group-session
+  protocol (create / join / leave / key-rotate messages, still riding the
+  existing encrypted channels for the control plane).
+- Likely lands after screen share; needs its own phase with a cap on group
+  size (e.g. 4–8) to keep the host's mix-down load bounded.
