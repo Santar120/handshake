@@ -30,6 +30,12 @@ dev = [
 calls = [
     "PyAudio>=0.2.14",
 ]
+# Video calls (Phase 7): OpenCV provides camera capture. Binary wheels for
+# macOS/Windows/Linux — no C library to install. The app degrades to
+# "video unavailable" without it; `pip install .[video]` enables it.
+video = [
+    "opencv-python>=4.8",
+]
 
 [project.scripts]
 handshake = "app.main:main"

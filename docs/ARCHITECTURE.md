@@ -71,6 +71,8 @@ Rules that keep the layers honest:
 | `addresses.py` | LAN IP detection and "best address" selection for the Identity Card. |
 | `audio.py` | (Phase 7) `OpusCodec` — encode/decode 20 ms Opus frames (48 kHz mono s16) via PyAV's `av.codec` API, plus a streaming `Resampler` (device rate → 48 kHz and back). No WebRTC; this is the whole codec path. |
 | `audio_io.py` | (Phase 7) `Microphone` (capture thread: native-rate input → resample to 48 kHz → 20 ms frames to a callback) and `Speaker` (bounded-queue worker: 48 kHz → device rate → output, drops oldest on overrun). Wraps the **optional** PyAudio backend; `is_available()` is False and everything degrades gracefully without it (`pip install .[calls]`). |
+| `video.py` | (Phase 7, video) `Vp8Codec` — encode/decode 320×180 @ 10 fps RGB frames to/from single VP8 packets via PyAV's `av.codec` API (~512 kbps). VP8/libvpx is used because PyAV's binary wheels ship it on every platform (unlike an H.264 decoder); the first packet is a keyframe, so a cold decoder renders immediately. |
+| `video_io.py` | (Phase 7, video) `Camera` (capture thread: OpenCV `VideoCapture` at a small fixed size, fps-paced, BGR→RGB, reports "no camera"/read failures to `on_error` instead of crashing) and `VideoSink` (latest remote frame + monotonic seq + frozen flag, for the UI to poll on a timer). Wraps the **optional** OpenCV backend; `is_available()` is False and video degrades gracefully without it (`pip install .[video]`). |
 
 ### app/protocol
 
@@ -271,6 +273,19 @@ All public `send_call_*` methods are non-blocking: they validate on the
 caller thread and schedule via `_submit` (never wait from the loop thread,
 so nothing deadlocks). The microphone callback sends via the blocking
 `_run` — safe because it runs on the capture thread, never the loop.
+
+### Video call (Phase 7 — in progress)
+
+The video path mirrors the voice path exactly: `Vp8Codec` + `Camera`/
+`VideoSink` are the media layer (both already in place, headless-tested);
+signaling and UI follow. Video rides the same `media` envelopes: the offer
+will carry the media types a peer will actually stream (so a voice-only peer
+and a video-capable peer can still pair), and video packets travel as a new
+media action with a per-call frame sequence number (the decoder's small
+delay is bounded, and the remote renders whatever the sink holds last).
+Camera and sink setup run on worker threads like the mic/speaker, and the
+same "no camera" graceful degradation applies as "no PortAudio" does for
+voice.
 
 ## Where things connect (the seams)
 

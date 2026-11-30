@@ -3,8 +3,9 @@
 > Read this first if you're a fresh AI session picking up this project.
 > Last updated: 2026-11-29. Working tree clean, `main` pushed to origin
 > (local and GitHub in sync). Voice calls (Phase 7, steps 1–4) are
-> committed and working; video + screen-share are the remaining Phase 7
-> items.
+> committed and working; the video foundations (steps 5–6: VP8 codec +
+> camera/display layer) are committed; video signaling + video UI +
+> screen-share are the remaining Phase 7 items.
 
 ## 1. What this project is
 
@@ -19,8 +20,10 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - **Phase 7 (voice/video calls) is IN PROGRESS.** Media rides the existing
   encrypted channel (Opus audio in `media` envelopes). **Voice calls are
   fully working** — codec, mic/speaker, signaling, and the in-call UI are
-  all committed (steps 1–4); only video + screen-share remain — see §6 and
-  the Phase 7 section of `docs/PLAN.md`.
+  all committed (steps 1–4). **Video foundations are committed** (steps 5–6:
+  VP8 codec + camera capture/display layer, both headless-tested); video
+  signaling, video UI, and screen-share remain — see §6 and the Phase 7
+  section of `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
@@ -43,17 +46,19 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - venv at `.venv` in workspace root. **Always use `.venv/bin/python`.**
   `python` is NOT on PATH.
 - Declared deps (`pyproject.toml`): PySide6, cryptography, argon2-cffi,
-  qrcode, Pillow, and for Phase 7 voice **`av>=19` + `numpy>=1.26`**
-  (Opus encode/decode + resampling; both ship binary wheels for
-  macOS/Windows/Linux). PyAudio is an **optional extra**:
-  `pip install .[calls]` (needs the PortAudio C library on macOS/Linux;
-  Windows wheels bundle it). Installed in the venv: PySide6 6.12.0,
-  cryptography 50.0.2, argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0,
-  pytest 9.2.0, shiboken6 6.12.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14.
+  qrcode, Pillow, and for Phase 7 media **`av>=19` + `numpy>=1.26`**
+  (Opus audio *and* VP8 video encode/decode; both ship binary wheels for
+  macOS/Windows/Linux — libvpx is present on every platform, which is why
+  we use VP8, not H.264). Two **optional extras**: `pip install .[calls]`
+  (PyAudio — needs the PortAudio C library on macOS/Linux; Windows wheels
+  bundle it) and `pip install .[video]` (opencv-python — binary wheels, no
+  C library). Installed in the venv: PySide6 6.12.0, cryptography 50.0.2,
+  argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0, pytest 9.2.0, shiboken6
+  6.12.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14, opencv-python 5.1.0.95.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
   attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
   NOT to use aiortc — the audio path is ours, not a media stack.
-- Tests: **~28 files, 208 tests, ALL GREEN** (verified 2026-11-29). Run:
+- Tests: **30 files, 225 tests, ALL GREEN** (verified 2026-11-29). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)
@@ -78,6 +83,38 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   Opus frames are 960 samples (20 ms @ 48 kHz); a single isolated frame
   decodes with visible startup error (codec warm-up), a continuous stream
   decodes faithfully. `av.time_base` is an int in v19, not a class.
+
+### Video library gotchas (learned 2026-11-29, for Phase 7 video)
+
+- **VP8 (`libvpx`) is present on every PyAV wheel** (macOS/Windows/Linux),
+  but an **H.264 *decoder* is not** on this machine (encoder only) — so we
+  encode/decode video in VP8, not H.264. libvpx is low-latency, which suits
+  a live 1:1 call.
+- **av 19 video encode/decode:**
+  ```python
+  enc = av.codec.Codec("libvpx", "w").create("video")
+  enc.width=320; enc.height=180; enc.pix_fmt="yuv420p"; enc.bit_rate=512_000
+  enc.open()
+  f = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat("yuv420p")
+  f.pts = n
+  pkts = list(enc.encode(f))            # VP8: exactly ONE packet per frame
+  raw = bytes(pkts[0])
+  dec = av.codec.Codec("libvpx", "r").create("video"); dec.open()
+  for fr in dec.decode(av.packet.Packet(raw)):
+      fr = fr.reformat("rgb24"); rgb = fr.to_ndarray("rgb24")
+  ```
+- **`VideoFrame.update_from_ndarray` is GONE in av 19** — build frames with
+  `from_ndarray(...)` + `.reformat(...)`, read them back with `.to_ndarray`.
+- **libvpx encoder: never `encode(None)` more than once.** The first
+  `encode(None)` flushes and *permanently ends* the encoder; a second call
+  (or any later frame) raises `EOFError`. So `Vp8Codec.flush()` is
+  idempotent (guarded by a flag), and `encode_frame` never falls back to
+  `encode(None)` (VP8 yields one packet per frame anyway).
+- **The first encoded frame is a keyframe** and a *fresh/cold* decoder
+  renders it immediately — no warm-up frames needed at call start.
+- VP8 has a **small, bounded decode delay** (0–2 frames); the receiver
+  renders whatever the sink last held, so the delay is imperceptible at
+  10 fps.
 
 ## 3. Crypto stack (LOCKED — do not change)
 
@@ -302,9 +339,23 @@ stale.
    `answer` `sdp` field was replaced by `action`+`profile`. See
    `app/protocol/messages.py`, `app/core/appcore.py`, `app/ui/main_window.py`,
    and PROTOCOL.md §"Media messages".
-   **Remaining:** (e) video after voice is stable — camera permission,
-   frame capture, an efficient codec carried the same way, and rendering —
-   then screen share over the same media path.
+
+   **Done (committed) — video foundations:** (e) `app/core/video.py` —
+   `Vp8Codec` (VP8 at 320×180 @ 10 fps, ~512 kbps, one packet per frame,
+   first packet a keyframe; encode/decode + base64 wire helpers) and
+   (f) `app/core/video_io.py` — `Camera` (OpenCV `VideoCapture` capture
+   thread, fps-paced, BGR→RGB, reports "no camera"/read failure instead of
+   crashing) + `VideoSink` (latest remote frame, monotonic seq, frozen
+   flag). Both are headless-tested against fakes; OpenCV is an optional
+   `.[video]` extra (binary wheels, no C library) and degrades to "video
+   unavailable" when absent.
+
+   **Remaining:** (g) **video signaling** — offer/answer carry the media
+   types a peer will stream (so voice-only ↔ video peers still pair),
+   video packets ride a new `media` action with a per-call frame sequence
+   number; then (h) **video UI** (remote + local preview panes, Video
+   button enablement, in-call video toggle); then (i) **screen share** over
+   the same media path. See the Phase 7 section of `docs/PLAN.md`.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.

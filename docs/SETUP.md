@@ -33,6 +33,21 @@ sudo apt install libportaudio2
 Without it, the app runs normally and the call controls simply report that
 calls are unavailable.
 
+### Optional: video calls
+
+Video calling uses [OpenCV](https://pypi.org/project/opencv-python/) for
+camera capture. It ships binary wheels for all three platforms — **no C
+library to install** — and is a separate optional extra; enable it with
+`pip install .[video]` (or `pip install .[calls,video]` for both).
+
+```bash
+.venv/bin/pip install ".[video]"
+```
+
+On first video call the OS may show a camera-permission prompt (macOS:
+System Settings → Privacy & Security → Camera). Without the extra, the app
+runs normally and the video button reports that video is unavailable.
+
 ## First launch (onboarding)
 
 1. Set a PIN (6–8 digits) — or skip it (the app warns that your identity

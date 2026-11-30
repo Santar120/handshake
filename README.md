@@ -61,15 +61,17 @@ encrypted channel.
 | 4 — Conflict rules | Append-only messages; primary-authored, revision-ordered shared state | ✅ Done |
 | 5 — Direct file transfers | Recipient-approved offers, ordered chunks with SHA-256 verification, resume after a dropped connection, in-session transfer manager | ✅ Done |
 | 6 — Per-chat Partitions | Opt-in encrypted file storage per conversation, per-chat quota + retention, both-sides browsing and recipient-approved retrieval | ✅ Done |
-| 7 — Voice & video calls | In progress — **voice calls are fully working** (codec, mic/speaker, signaling, in-call UI with mute/answer/reject/hang-up), all over the encrypted channel; video & screen share remain | 🚧 In progress |
+| 7 — Voice & video calls | In progress — **voice calls are fully working** (codec, mic/speaker, signaling, in-call UI with mute/answer/reject/hang-up), and the video foundations are in (VP8 codec + camera capture/display, over the same encrypted channel); video signaling, video UI & screen share remain | 🚧 In progress |
 
-**What's next (Phase 7):** voice calls carried over the existing encrypted
-channel (Opus audio inside `media` envelopes — no WebRTC). Done and
-verified: the Opus codec, microphone/speaker adapters, the
-offer→answer→in-call→hang-up state machine, and the in-call UI. To enable
-calls on a machine, install the optional audio extra (`pip install .[calls]`,
-needs PortAudio on macOS/Linux); without it the app runs normally and the
-voice button explains why. Next: video, then screen share, over the same
+**What's next (Phase 7):** media carried over the existing encrypted
+channel (no WebRTC). Voice calls are done and verified end-to-end: the
+Opus codec, microphone/speaker adapters, the offer→answer→in-call→hang-up
+state machine, and the in-call UI. Video is underway on the same path: the
+VP8 codec and the camera-capture/display layer are in place. To enable calls
+on a machine, install the optional extras (`pip install .[calls]` for
+voice — needs PortAudio on macOS/Linux; `pip install .[video]` for camera
+access); without them the app runs normally and the relevant button explains
+why. Next: video signaling + video UI, then screen share, over the same
 path. Call controls stay hidden while disconnected.
 
 The full roadmap and back-burner ideas live in

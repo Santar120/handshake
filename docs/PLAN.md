@@ -214,10 +214,30 @@ a local git stash, not in the history.)
       microphone-permission prompt (the explicit permission on
       macOS/Windows; macOS offers no pre-check API) never freezes the
       window. A dropped connection tears the call down (`drop_call`).
-- [ ] **Video after voice is stable**: camera permission, frame capture,
-      an efficient codec carried the same way, and rendering. Screen
-      share reuses the same media path (`screen_share_*` messages are
-      already scaffolded). The Video/Screen-share buttons stay hidden
+- [ ] **Video after voice is stable** (in progress — media rides the same
+      encrypted channel as voice; VP8 chosen over H.264 because PyAV's
+      binary wheels ship libvpx on every platform):
+      - [x] **Video codec**: `app/core/video.py` — VP8 at 320×180 @ 10 fps,
+            ~512 kbps (a 1:1 call, not a stream; packets are a few hundred
+            bytes to a few KB, far under the frame limit). Cold-decoder
+            round-trip verified: the first packet is a keyframe and decodes
+            immediately.
+      - [x] **Camera capture + display sink**: `app/core/video_io.py` — a
+            `Camera` capture thread (OpenCV `VideoCapture`, fps-paced, BGR→RGB,
+            injectable for tests, reports "no camera"/read failure instead of
+            crashing) and a `VideoSink` (latest remote frame + seq + frozen
+            flag for the UI). OpenCV is an optional extra
+            (`pip install .[video]`, binary wheels, no C library); without it
+            the app degrades to "video unavailable".
+      - [ ] **Video signaling**: offer/answer carry the media types a peer
+            will actually stream (voice, voice+video), staying compatible
+            with voice-only peers; video packets travel as a new `media`
+            action with a per-call frame sequence number.
+      - [ ] **Video UI**: remote + local preview panes in the call panel
+            (timer-throttled), Video button enablement, and a shared
+            "you have video" toggle once in a call.
+      Screen share reuses the same media path (`screen_share_*` messages
+      are already scaffolded). The Video/Screen-share buttons stay hidden
       while disconnected and disabled with a "not available yet" tooltip
       until that lands.
 
