@@ -11,6 +11,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.appcore import AppCore
+from ..core.video import VIDEO_HEIGHT, VIDEO_WIDTH
 from ..core.vault import Peer
 from ..protocol.messages import TYPE_TEXT, Envelope
 from ..protocol.states import ConnState
@@ -53,6 +55,79 @@ from .rotate_dialog import RotateKeysDialog, RotateResultDialog
 from .screen_lock import ScreenLockWatcher
 from .settings_dialog import SettingsDialog
 from .theme import DARK_QSS
+
+
+class _VideoPane(QWidget):
+    """One video preview pane: a scaled video frame plus a caption, or a
+    placeholder (waiting / paused). The call panel's poll timer feeds it
+    frames from the call's VideoSink; seq/frozen tracking skips re-painting
+    when nothing new arrived."""
+
+    PLACEHOLDER = "waiting for video…"
+
+    def __init__(self, caption: str, size: QSize, parent=None) -> None:
+        super().__init__(parent)
+        self._caption = caption
+        self._size = size
+        self._last_seq = -2  # sentinel: the sink's seq starts at -1
+        self._frozen = True
+        self._dirty = True
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self._frame = QLabel()
+        self._frame.setObjectName("video_pane")
+        self._frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._frame.setFixedSize(size)
+        self._cap = QLabel(caption)
+        self._cap.setObjectName("video_caption")
+        self._cap.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(self._frame)
+        lay.addWidget(self._cap)
+        self._show_placeholder()
+
+    def refresh(self, sink) -> None:
+        """Poll the call's VideoSink (``latest()``/``seq()``/``frozen``) and
+        repaint only when the stream or its frozen state changed."""
+        if sink is None:
+            if self._dirty:
+                self._show_placeholder()
+            return
+        seq, frozen = sink.seq(), sink.frozen
+        if seq == self._last_seq and frozen == self._frozen and not self._dirty:
+            return
+        self._dirty = False
+        self._frozen = frozen
+        frame = sink.latest()
+        if frame is not None and len(frame) == VIDEO_WIDTH * VIDEO_HEIGHT * 3:
+            img = QImage(frame, VIDEO_WIDTH, VIDEO_HEIGHT,
+                         QImage.Format.Format_RGB888)
+            self._frame.setPixmap(QPixmap.fromImage(
+                img.scaled(
+                    self._size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            ))
+        else:
+            self._show_placeholder()
+        self._last_seq = seq
+        self._cap.setText(
+            f"video paused — {self._caption}" if frozen else self._caption
+        )
+
+    def _show_placeholder(self) -> None:
+        self._dirty = False
+        self._frame.clear()
+        self._frame.setText(self.PLACEHOLDER)
+
+    def reset(self) -> None:
+        """Blank the pane and forget the stream (call ended / peer changed)."""
+        self._last_seq = -2
+        self._frozen = True
+        self._dirty = True
+        self._show_placeholder()
+        self._cap.setText(self._caption)
 
 
 def _navigation_icon(kind: str) -> QIcon:
@@ -91,9 +166,11 @@ class ChatView(QWidget):
         self._peer_fp: str | None = None
         self._peer_alias = ""
         self._last_day: str | None = None
-        # Current voice-call state for this peer (None / calling / offered /
-        # in_call), driven by AppCore's call_state_changed signal.
+        # Current call state for this peer (None / calling / offered /
+        # in_call), driven by AppCore's call_state_changed signal, plus
+        # whether the call carries video (call_video_changed).
         self._call_state: str | None = None
+        self._video_on = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -119,10 +196,7 @@ class ChatView(QWidget):
         self._voice_call_btn.clicked.connect(self._on_voice_call)
         self._voice_call_btn.hide()
         self._video_call_btn = QPushButton("Video call")
-        self._video_call_btn.setEnabled(False)
-        self._video_call_btn.setToolTip(
-            "Video calling is not available yet."
-        )
+        self._video_call_btn.clicked.connect(self._on_video_call)
         self._video_call_btn.hide()
         self._screen_share_btn = QPushButton("Screen share")
         self._screen_share_btn.setEnabled(False)
@@ -141,11 +215,29 @@ class ChatView(QWidget):
         hlayout.addWidget(self._screen_share_btn)
         root.addWidget(header)
 
-        # -- voice-call panel (shown while a call is active) ---------------
+        # -- call panel (voice and/or video; shown while a call is active) --
         self._call_panel = QFrame()
         self._call_panel.setObjectName("card")
-        call_layout = QHBoxLayout(self._call_panel)
+        call_layout = QVBoxLayout(self._call_panel)
         call_layout.setContentsMargins(12, 8, 12, 8)
+        call_layout.setSpacing(6)
+
+        # Video preview panes (above the controls row). Shown only when the
+        # call carries video; the local pane is the caller's self-view.
+        pane_size = QSize(160, 90)
+        self._remote_video_pane = _VideoPane("peer", pane_size)
+        self._local_video_pane = _VideoPane("you", pane_size)
+        self._remote_video_pane.hide()
+        self._local_video_pane.hide()
+        pane_row = QHBoxLayout()
+        pane_row.setContentsMargins(0, 0, 0, 0)
+        pane_row.addWidget(self._remote_video_pane)
+        pane_row.addWidget(self._local_video_pane)
+        pane_row.addStretch(1)
+        call_layout.addLayout(pane_row)
+
+        # Controls row: status + answer/reject/mute/hang-up.
+        controls_row = QHBoxLayout()
         self._call_status = QLabel("Calling…")
         self._call_status.setObjectName("call_status")
         self._call_answer_btn = QPushButton("Answer")
@@ -160,14 +252,21 @@ class ChatView(QWidget):
         self._call_hangup_btn = QPushButton("Hang up")
         self._call_hangup_btn.setObjectName("danger")
         self._call_hangup_btn.clicked.connect(self._on_call_hangup)
-        call_layout.addWidget(self._call_status)
-        call_layout.addStretch(1)
-        call_layout.addWidget(self._call_answer_btn)
-        call_layout.addWidget(self._call_reject_btn)
-        call_layout.addWidget(self._call_mute_btn)
-        call_layout.addWidget(self._call_hangup_btn)
+        controls_row.addWidget(self._call_status)
+        controls_row.addStretch(1)
+        controls_row.addWidget(self._call_answer_btn)
+        controls_row.addWidget(self._call_reject_btn)
+        controls_row.addWidget(self._call_mute_btn)
+        controls_row.addWidget(self._call_hangup_btn)
+        call_layout.addLayout(controls_row)
         self._call_panel.hide()
         root.addWidget(self._call_panel)
+
+        # Polls the call's video sinks so the panes track new frames (the
+        # sink seq skips repaints when nothing new arrived).
+        self._video_poll_timer = QTimer(self)
+        self._video_poll_timer.setInterval(100)
+        self._video_poll_timer.timeout.connect(self._poll_video_panes)
 
         # -- messages -------------------------------------------------------
         self._scroll = QScrollArea()
@@ -205,6 +304,9 @@ class ChatView(QWidget):
         # Re-sync the call panel with any call already active for this peer
         # (e.g. switching back to the chat while a call is in progress).
         self._call_state = self._core.call_state(peer.fingerprint_display)
+        self._video_on = self._core.call_video_on(peer.fingerprint_display)
+        self._remote_video_pane.reset()
+        self._local_video_pane.reset()
         self._call_mute_btn.blockSignals(True)
         self._call_mute_btn.setChecked(
             self._call_state is not None
@@ -281,6 +383,17 @@ class ChatView(QWidget):
             if voice_available
             else "Voice calls need PyAudio (pip install .[calls])."
         )
+        # The video button mirrors the voice one; it offers every media
+        # this machine can do (a video call is a voice+video call when the
+        # audio backend is also present).
+        self._video_call_btn.setVisible(connected and self._call_state is None)
+        video_available = self._core.video_available()
+        self._video_call_btn.setEnabled(video_available)
+        self._video_call_btn.setToolTip(
+            "Start a video call"
+            if video_available
+            else "Video calls need OpenCV (pip install .[video])."
+        )
         self._update_call_panel(connected)
         # Force style refresh.
         self._status_pill.style().unpolish(self._status_pill)
@@ -297,12 +410,64 @@ class ChatView(QWidget):
             self._call_mute_btn.blockSignals(False)
         self._refresh_status()
 
+    def on_call_video(self, fp: str, on: bool) -> None:
+        """Video leg of the call with ``fp`` turned on/off (started, trimmed
+        to voice, or ended) — driven by AppCore's call_video_changed."""
+        if fp != self._peer_fp:
+            return
+        self._video_on = on
+        self._refresh_status()
+
+    def _on_video_call(self) -> None:
+        if self._peer_fp is None or self._call_state is not None:
+            return
+        self._core.send_call_offer(self._peer_fp)
+
+    def _poll_video_panes(self) -> None:
+        """Timer tick: refresh each visible pane from its call sink."""
+        if self._remote_video_pane.isVisible():
+            self._remote_video_pane.refresh(
+                self._core.call_video_sink(self._peer_fp)
+            )
+        if self._local_video_pane.isVisible():
+            self._local_video_pane.refresh(
+                self._core.call_local_video_sink(self._peer_fp)
+            )
+
     def _update_call_panel(self, connected: bool) -> None:
         state = self._call_state
         if not connected or state is None:
             self._call_panel.hide()
+            self._remote_video_pane.hide()
+            self._local_video_pane.hide()
+            self._remote_video_pane.reset()
+            self._local_video_pane.reset()
+            self._video_poll_timer.stop()
             return
         self._call_panel.show()
+        # Panes: our self-view appears as soon as our camera is running
+        # (calling, or offered — the callee's camera starts before the user
+        # answers); the remote pane only once the call is live. If the call
+        # was trimmed to voice, both hide.
+        video_panes = bool(
+            self._video_on and state in ("calling", "offered", "in_call")
+        )
+        show_remote = bool(self._video_on and state == "in_call")
+        self._remote_video_pane.setVisible(show_remote)
+        self._local_video_pane.setVisible(video_panes)
+        if video_panes:
+            if not self._video_poll_timer.isActive():
+                self._video_poll_timer.start()
+            self._remote_video_pane.refresh(
+                self._core.call_video_sink(self._peer_fp)
+            )
+            self._local_video_pane.refresh(
+                self._core.call_local_video_sink(self._peer_fp)
+            )
+        else:
+            self._video_poll_timer.stop()
+            self._remote_video_pane.reset()
+            self._local_video_pane.reset()
         if state == "calling":
             self._call_status.setText("Calling…")
             self._call_answer_btn.hide()
@@ -638,6 +803,7 @@ class MainWindow(QMainWindow):
         core.message_received.connect(self._on_message)
         core.connection_lost.connect(self._on_lost)
         core.call_state_changed.connect(self._on_call_state)
+        core.call_video_changed.connect(self._on_call_video)
         core.error.connect(self._on_error)
         core.peer_discovered.connect(self._on_peer_discovered)
         core.peers_changed.connect(self.refresh_peers)
@@ -1072,6 +1238,9 @@ class MainWindow(QMainWindow):
 
     def _on_call_state(self, fp: str, state: str) -> None:
         self._chat_view.on_call_state(fp, state)
+
+    def _on_call_video(self, fp: str, on: bool) -> None:
+        self._chat_view.on_call_video(fp, on)
 
     def _on_error(self, message: str) -> None:
         self._status.showMessage(message, 8000)

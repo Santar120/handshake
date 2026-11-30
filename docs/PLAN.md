@@ -240,13 +240,22 @@ a local git stash, not in the history.)
             (`no-audio` / `no-video` / `no-media`). The caller trims to the
             media the answer lists. Verified headless: voice+video both ways,
             every degradation path, legacy peer, and stale-frame drops.
-      - [ ] **Video UI**: remote + local preview panes in the call panel
-            (timer-throttled), Video button enablement, and a shared
-            "you have video" toggle once in a call.
+      - [x] **Video UI**: the call panel gains two preview panes — the
+            peer's video and a local self-view — fed by a 100 ms poll timer
+            that reads the call's `VideoSink`s (seq-tracked, so no repaint
+            when nothing new arrived; a frozen stream greys the pane). The
+            self-view appears as soon as our camera runs (while calling, or
+            offered — before answering); the remote pane only once in-call;
+            both hide (and the timer stops) when the call is trimmed to
+            voice or ends, driven by `call_video_changed`. The Video call
+            button is enabled when OpenCV is present (same install-hint
+            tooltip pattern as the Voice button) and offers every media the
+            machine can do. Verified headless, including a red-frame render
+            check of the pane pixmap.
       Screen share reuses the same media path (`screen_share_*` messages
-      are already scaffolded). The Video/Screen-share buttons stay hidden
-      while disconnected and disabled with a "not available yet" tooltip
-      until that lands.
+      are already scaffolded). The Screen-share button stays hidden while
+      disconnected and disabled with a "not available yet" tooltip until it
+      lands.
 
 ## Back burner (recorded, not scheduled)
 

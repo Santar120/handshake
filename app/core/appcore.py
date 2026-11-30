@@ -214,7 +214,8 @@ class AppCore(QObject):
         # "codec": OpusCodec|None, "mic": Microphone|None, "speaker":
         # Speaker|None, "frame_seq": int, "media": [..],
         # "vcodec": Vp8Codec|None, "camera": Camera|None, "vsink":
-        # VideoSink|None, "video_seq": int}. Only one call per peer at a
+        # VideoSink|None (remote frames), "lsink": VideoSink|None (local
+        # preview frames), "video_seq": int}. Only one call per peer at a
         # time; "media" is the negotiated list of media types carried (a
         # subset of ["voice", "video"]).
         self._calls: dict[str, dict] = {}
@@ -942,6 +943,14 @@ class AppCore(QObject):
             return None
         return call.get("vsink")
 
+    def call_local_video_sink(self, fp: str):
+        """Public: the call's local-preview sink (for the UI's self-view
+        pane), or None when the call has no video side."""
+        call = self._calls.get(fp)
+        if call is None or MEDIA_VIDEO not in call.get("media", []):
+            return None
+        return call.get("lsink")
+
     def _media_types_available(self) -> list[str]:
         """The media types this device can currently offer (voice/video)."""
         types = []
@@ -1015,6 +1024,7 @@ class AppCore(QObject):
             "vcodec": None,
             "camera": None,
             "vsink": None,
+            "lsink": None,  # local preview frames (the UI's self-view pane)
         }
         # Each media type starts independently and degrades on failure: a
         # dead camera never kills a voice call, and a missing PyAudio never
@@ -1071,25 +1081,30 @@ class AppCore(QObject):
             from .video import Vp8Codec
 
             vcodec = Vp8Codec()
-            sink = self._video().VideoSink()
+            vsink = self._video().VideoSink()
+            lsink = self._video().VideoSink()  # local frames for the self-view
             camera = self._video().Camera(
                 self._on_video_frame,
-                on_error=lambda reason: sink.set_frozen(True),
+                on_error=lambda reason: (
+                    vsink.set_frozen(True), lsink.set_frozen(True)
+                ),
             )
-            call["vcodec"], call["vsink"], call["camera"] = vcodec, sink, camera
+            call["vcodec"], call["vsink"], call["camera"] = vcodec, vsink, camera
+            call["lsink"] = lsink
             opened = camera.start()  # opens synchronously (worker thread)
         except Exception as exc:
             self._stop_video(call)
             self.error.emit(f"video unavailable: {exc}")
             return False
         if not opened:
-            # No camera (or it just dropped): freeze the sink and tear the
+            # No camera (or it just dropped): freeze the sinks and tear the
             # video side down. The call itself can continue without it.
-            sink.set_frozen(True)
+            vsink.set_frozen(True)
+            lsink.set_frozen(True)
             self._stop_video(call)
             self.error.emit(f"video unavailable: {getattr(camera, 'error', None)}")
             return False
-        sink.set_frozen(False)
+        vsink.set_frozen(False)
         return True
 
     def _stop_voice(self, call: dict) -> None:
@@ -1125,9 +1140,10 @@ class AppCore(QObject):
             except Exception:
                 pass
             call["camera"] = None
-        sink = call.get("vsink")
-        if sink is not None:
-            sink.set_frozen(True)
+        # Freeze both sinks so the panes grey out (last frame stays visible).
+        for sink in (call.get("vsink"), call.get("lsink")):
+            if sink is not None:
+                sink.set_frozen(True)
         call["vcodec"] = None
 
     def _teardown_call(self, call: dict) -> None:
@@ -1219,12 +1235,16 @@ class AppCore(QObject):
     # -- video frames (Phase 7, video) --------------------------------------
     def _on_video_frame(self, rgb: Any) -> None:
         """Camera callback (capture thread): encode and send each frame to
-        every live call that carries video — mirrors ``_on_call_frame``."""
+        every live call that carries video, and hand it to the local preview
+        sink — mirrors ``_on_call_frame``."""
         for fp, call in list(self._calls.items()):
             if MEDIA_VIDEO not in call.get("media", []):
                 continue
             if call["state"] not in ("calling", "in_call"):
                 continue
+            lsink = call.get("lsink")
+            if lsink is not None and not lsink.frozen:
+                lsink.update(rgb)
             self._send_video_frame(fp, call, rgb)
 
     def _send_video_frame(self, fp: str, call: dict, rgb: Any) -> None:
@@ -1292,6 +1312,8 @@ class AppCore(QObject):
             await self._end_call_task(fp)
             return
         call = self._calls.get(fp)
+        if call and MEDIA_VIDEO in call.get("media", []):
+            self.call_video_changed.emit(fp, True)
         offered = list(call["media"]) if call else media
         env = Envelope.media_offer(
             self.identity.fingerprint_display, 0,
@@ -1338,6 +1360,9 @@ class AppCore(QObject):
             self.call_state_changed.emit(fp, "ended")
             return
         self.call_state_changed.emit(fp, "offered")
+        call = self._calls.get(fp)
+        if call and MEDIA_VIDEO in call.get("media", []):
+            self.call_video_changed.emit(fp, True)
 
     async def _answer_call(self, fp: str, conn) -> None:
         call = self._calls.get(fp)

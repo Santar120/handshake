@@ -86,6 +86,13 @@ QFrame#bubble_theirs {
     border: 1px solid #3a4048;
     border-radius: 10px;
 }
+QLabel#video_pane {
+    background-color: #10131a;
+    border: 1px solid #33373f;
+    border-radius: 8px;
+    color: #5a5f68;
+}
+QLabel#video_caption { color: #8a8f98; font-size: 11px; }
 QFrame#divider_line { background-color: #2a2e35; max-height: 1px; min-height: 1px; }
 QLabel#date_divider { color: #8a8f98; font-size: 11px; padding: 0 8px; }
 QFrame#pill {

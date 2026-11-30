@@ -91,6 +91,7 @@ def test_call_controls_only_show_when_connected(qapp, tmp_path, monkeypatch):
     cv._peer_fp = PEER_FP
     monkeypatch.setattr(cv._core, "is_connected", lambda _fp: False)
     monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    monkeypatch.setattr(cv._core, "video_available", lambda: True)
     cv._refresh_status()
     assert not cv._voice_call_btn.isVisible()
     assert not cv._video_call_btn.isVisible()
@@ -98,13 +99,35 @@ def test_call_controls_only_show_when_connected(qapp, tmp_path, monkeypatch):
 
     monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
     cv._refresh_status()
-    # Voice is real now: enabled when the audio backend is present.
+    # Both buttons are real now: each is enabled when its backend is present.
     assert cv._voice_call_btn.isVisible()
     assert cv._voice_call_btn.isEnabled()
     assert cv._video_call_btn.isVisible()
-    # Video is still a placeholder (Phase 7 step 5) — stays disabled.
-    assert not cv._video_call_btn.isEnabled()
+    assert cv._video_call_btn.isEnabled()
     assert not cv._call_panel.isVisible()
+
+
+def test_video_button_disabled_when_backend_missing(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "video_available", lambda: False)
+    cv._refresh_status()
+    assert cv._video_call_btn.isVisible()
+    assert not cv._video_call_btn.isEnabled()
+    assert "pip install" in cv._video_call_btn.toolTip()
+
+
+def test_video_button_starts_call(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "video_available", lambda: True)
+    offered: list = []
+    monkeypatch.setattr(cv._core, "send_call_offer", lambda fp: offered.append(fp) or True)
+    cv._refresh_status()
+    cv._on_video_call()
+    assert offered == [PEER_FP]
 
 
 def test_voice_button_disabled_when_audio_unavailable(qapp, tmp_path, monkeypatch):
@@ -208,6 +231,137 @@ def test_call_ui_ended_restores_voice_button(qapp, tmp_path, monkeypatch):
     assert cv._call_state is None
     assert cv._voice_call_btn.isVisible()
     assert not cv._call_panel.isVisible()
+
+
+# -- video UI (Phase 7, step 8) --------------------------------------------
+
+def _video_core_state(cv, monkeypatch, video_available=True):
+    """Monkeypatch the core the way a video-capable, connected call looks."""
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    monkeypatch.setattr(cv._core, "video_available", lambda: video_available)
+    monkeypatch.setattr(cv._core, "call_muted", lambda _fp: False)
+    monkeypatch.setattr(cv._core, "call_video_on", lambda _fp: False)
+    monkeypatch.setattr(cv._core, "call_video_sink", lambda _fp: None)
+    monkeypatch.setattr(cv._core, "call_local_video_sink", lambda _fp: None)
+
+
+def test_video_panes_show_when_call_has_video(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    _video_core_state(cv, monkeypatch)
+    cv._refresh_status()
+    cv.on_call_video(PEER_FP, True)
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    assert cv._call_panel.isVisible()
+    assert cv._remote_video_pane.isVisible()
+    assert cv._local_video_pane.isVisible()
+    assert cv._video_poll_timer.isActive()
+    # No frames yet: both panes show the waiting placeholder (no pixmap).
+    assert cv._remote_video_pane._frame.text() == cv._remote_video_pane.PLACEHOLDER
+    assert cv._remote_video_pane._frame.pixmap().isNull()
+
+
+def test_video_panes_hidden_for_voice_only_call(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    _video_core_state(cv, monkeypatch)
+    cv._refresh_status()
+    cv.on_call_state(PEER_FP, "in_call")  # no on_call_video(True)
+    qapp.processEvents()
+    assert cv._call_panel.isVisible()
+    assert not cv._remote_video_pane.isVisible()
+    assert not cv._local_video_pane.isVisible()
+    assert not cv._video_poll_timer.isActive()
+
+
+def test_offered_call_shows_local_pane_only(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    cv._peer_alias = "Bob"
+    _video_core_state(cv, monkeypatch)
+    cv._refresh_status()
+    cv.on_call_video(PEER_FP, True)
+    cv.on_call_state(PEER_FP, "offered")
+    qapp.processEvents()
+    # Our camera is already running (self-view); no remote video yet.
+    assert cv._local_video_pane.isVisible()
+    assert not cv._remote_video_pane.isVisible()
+
+
+def test_remote_pane_renders_sink_frames(qapp, tmp_path, monkeypatch):
+    from app.core.video_io import VideoSink
+
+    sink = VideoSink()
+    # Solid red 320x180 frame, as Vp8Codec.decode_packet would deliver it.
+    sink.update(b"\xff\x00\x00" * 320 * 180)
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    _video_core_state(cv, monkeypatch)
+    monkeypatch.setattr(cv._core, "call_video_sink", lambda _fp: sink)
+    cv._refresh_status()
+    cv.on_call_video(PEER_FP, True)
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    cv._poll_video_panes()
+    pane = cv._remote_video_pane
+    pix = pane._frame.pixmap()
+    assert pix is not None and (pix.width(), pix.height()) == (160, 90)
+    color = pix.toImage().pixelColor(80, 45).getRgb()
+    assert color[0] > 200 and color[1] < 30 and color[2] < 30  # red-ish
+
+
+def test_video_trim_hides_panes(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    _video_core_state(cv, monkeypatch)
+    cv._refresh_status()
+    cv.on_call_video(PEER_FP, True)
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    assert cv._remote_video_pane.isVisible()
+    assert cv._video_poll_timer.isActive()
+    # The call gets trimmed to voice (e.g. the peer has no camera): the
+    # video leg's signal tells the UI to put the panes away.
+    cv.on_call_video(PEER_FP, False)
+    qapp.processEvents()
+    assert cv._call_panel.isVisible()  # the (voice) call itself continues
+    assert not cv._remote_video_pane.isVisible()
+    assert not cv._local_video_pane.isVisible()
+    assert not cv._video_poll_timer.isActive()
+
+
+def test_hangup_resets_video_panes(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    _video_core_state(cv, monkeypatch)
+    cv._refresh_status()
+    cv.on_call_video(PEER_FP, True)
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    cv.on_call_state(PEER_FP, "ended")
+    qapp.processEvents()
+    assert not cv._call_panel.isVisible()
+    assert not cv._remote_video_pane.isVisible()
+    assert not cv._video_poll_timer.isActive()
+    assert cv._video_on is False or cv._call_state is None
+
+
+def test_main_window_routes_call_video_changed(qapp, tmp_path, monkeypatch):
+    from app.ui.main_window import MainWindow
+
+    core = _core(tmp_path)
+    window = MainWindow(core)
+    chat = window._chat_view
+    chat._peer_fp = PEER_FP
+    window.show()
+    core.call_video_changed.emit(PEER_FP, True)
+    qapp.processEvents()
+    assert chat._video_on is True
+    core.call_video_changed.emit(PEER_FP, False)
+    qapp.processEvents()
+    assert chat._video_on is False
 
 
 def test_local_archive_preference_can_be_disabled_from_chat_settings(

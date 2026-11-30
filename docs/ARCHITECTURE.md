@@ -97,7 +97,7 @@ Rules that keep the layers honest:
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls). The **Voice call** button is live (Phase 7): enabled while connected when the audio backend is present, and a call panel driven by `call_state_changed` shows Calling…/Cancel, incoming Answer/Reject, and Mute/Hang up. Video and screen-share buttons stay visible-while-connected but disabled with a "not available yet" tooltip until their transports land. |
+| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls). The **Voice** and **Video** call buttons are live (Phase 7): each is enabled while connected when its backend is present. The call panel (driven by `call_state_changed`) shows Calling…/Cancel, incoming Answer/Reject, and Mute/Hang up; when the call carries video (driven by `call_video_changed`), the panel also shows two preview panes — the peer's video and a local self-view — fed by a 100 ms timer polling the call's sinks. The screen-share button stays visible-while-connected but disabled with a "not available yet" tooltip until it lands. |
 | `settings_dialog.py` | General settings (port, address, theme), export/import backup, separate device-local presence and auto-connect controls, and a Mirrors subpage: generate/revoke the pairing key, list trusted mirrors with per-mirror connection and queued-delivery status, and revoke a mirror. |
 | `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
@@ -274,7 +274,7 @@ caller thread and schedule via `_submit` (never wait from the loop thread,
 so nothing deadlocks). The microphone callback sends via the blocking
 `_run` — safe because it runs on the capture thread, never the loop.
 
-### Video call (Phase 7 — signaling done, UI next)
+### Video call (Phase 7 — signaling + UI done, screen share next)
 
 The video path mirrors the voice path: `Vp8Codec` + `Camera`/`VideoSink`
 are the media layer, and signaling rides the same `media` envelopes.
@@ -288,12 +288,29 @@ does the callee reject (`no-audio` / `no-video` / `no-media`). The caller
 trims to the media the answer lists, stopping the dropped leg on a worker
 thread and emitting `call_video_changed` so the UI can hide its preview.
 Video packets travel as a `media` `video` action (base64 VP8 +
-`seq_offset`); the loop thread decodes into the sink and drops stale
-frames (`seq_offset` ≤ last delivered). Camera and sink setup/teardown
-run on worker threads like the mic/speaker (a `stop()` joins the capture
-thread), and `Camera.start()` opens the device synchronously on that
-worker so the OS permission prompt can't stall the UI. Only the in-call
-video UI (preview panes + Video button) remains before screen share.
+`seq_offset`); the loop thread decodes into the per-call remote sink and
+drops stale frames (`seq_offset` ≤ last delivered). Each call also owns a
+**local preview sink** (`lsink`) that the camera callback feeds with raw
+frames, so the UI can show a self-view without re-reading the device.
+Camera and sink setup/teardown run on worker threads like the mic/speaker
+(a `stop()` joins the capture thread), and `Camera.start()` opens the
+device synchronously on that worker so the OS permission prompt can't
+stall the UI.
+
+**Video UI.** `ChatView` owns two `_VideoPane` widgets (the peer's video,
+and a "you" self-view) above the call-panel controls row. A 100 ms
+`QTimer` polls `call_video_sink(fp)` / `call_local_video_sink(fp)` and
+hands each sink to its pane; the pane repaints only when the sink's seq
+(or frozen flag) changes, converts the 320×180 RGB bytes to a scaled
+`QPixmap`, and shows a "waiting for video…" placeholder until the first
+frame (or "video paused" when frozen). Panes appear when the call carries
+video — the self-view from `calling`/`offered` (our camera is already
+running), the remote pane from `in_call` — and both hide (timer stops,
+panes reset) when `call_video_changed(fp, False)` arrives (call trimmed
+to voice, or ended). The **Video call** button is enabled when the OpenCV
+backend is present (tooltip explains the missing extra otherwise) and
+starts the same offer/answer flow as voice, offering every media this
+machine can do.
 
 ## Where things connect (the seams)
 

@@ -61,21 +61,21 @@ encrypted channel.
 | 4 — Conflict rules | Append-only messages; primary-authored, revision-ordered shared state | ✅ Done |
 | 5 — Direct file transfers | Recipient-approved offers, ordered chunks with SHA-256 verification, resume after a dropped connection, in-session transfer manager | ✅ Done |
 | 6 — Per-chat Partitions | Opt-in encrypted file storage per conversation, per-chat quota + retention, both-sides browsing and recipient-approved retrieval | ✅ Done |
-| 7 — Voice & video calls | In progress — **voice calls are fully working** (codec, mic/speaker, signaling, in-call UI with mute/answer/reject/hang-up), and video is working through signaling (VP8 codec, camera capture/display, multi-media negotiation with graceful degradation, and video frame transport over the same encrypted channel); the in-call video UI & screen share remain | 🚧 In progress |
+| 7 — Voice & video calls | In progress — **voice and video calls are both working**: Opus voice (codec, mic/speaker, in-call UI) and VP8 video (codec, camera, multi-media negotiation with graceful degradation, frame transport, and preview panes with a self-view), all over the same encrypted channel; screen share remains | 🚧 In progress |
 
 **What's next (Phase 7):** media carried over the existing encrypted
-channel (no WebRTC). Voice calls are done and verified end-to-end: the
-Opus codec, microphone/speaker adapters, the offer→answer→in-call→hang-up
-state machine, and the in-call UI. Video is now working through signaling
-on the same path: the VP8 codec, the camera-capture/display layer, and a
-multi-media negotiation where a call can carry voice, video, or both — a
-missing camera or mic degrades the call to the other media instead of
-killing it, and older voice-only peers keep working. To enable calls on a
-machine, install the optional extras (`pip install .[calls]` for voice —
-needs PortAudio on macOS/Linux; `pip install .[video]` for camera access);
-without them the app runs normally and the relevant button explains why.
-Next: the in-call video UI (remote/local preview panes), then screen
-share, over the same path. Call controls stay hidden while disconnected.
+channel (no WebRTC). Voice and video calls are both working and verified
+end-to-end: Opus voice (codec, mic/speaker, the offer→answer→in-call→
+hang-up state machine, in-call UI) and VP8 video on the same path — the
+codec, the camera layer, a multi-media negotiation where a call can carry
+voice, video, or both (a missing camera or mic degrades the call to the
+other media instead of killing it; older voice-only peers keep working),
+and the in-call UI with preview panes for the peer's video and your own
+camera. To enable calls on a machine, install the optional extras
+(`pip install .[calls]` for voice — needs PortAudio on macOS/Linux;
+`pip install .[video]` for camera access); without them the app runs
+normally and the relevant button explains why. Next: screen share, over
+the same path. Call controls stay hidden while disconnected.
 
 The full roadmap and back-burner ideas live in
 [docs/PLAN.md](docs/PLAN.md).

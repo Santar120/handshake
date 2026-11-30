@@ -2,12 +2,12 @@
 
 > Read this first if you're a fresh AI session picking up this project.
 > Last updated: 2026-11-30. Working tree clean, `main` pushed to origin
-> (local and GitHub in sync). Voice calls (Phase 7, steps 1–4) and the
-> video foundations (steps 5–6: VP8 codec + camera/display layer) are
-> committed and working; **video signaling + frame transport (step 7) is
-> committed and working** — a call now carries voice, video, or both, with
-> per-media graceful degradation. **The remaining Phase 7 items are the
-> in-call video UI (step 8) and screen share (step 9).**
+> (local and GitHub in sync). **Phase 7 voice and video calls are both
+> complete through the UI** — voice (steps 1–4) and video (steps 5–8: VP8
+> codec + camera/display + multi-media negotiation with graceful
+> degradation + VP8 frame transport + in-call preview panes with a
+> self-view) are all committed and working over the same encrypted
+> channel. **The only remaining Phase 7 item is screen share (step 9).**
 
 ## 1. What this project is
 
@@ -19,14 +19,16 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   (one-time + first-run pairing), continuous mirroring (roster, event sync,
   signed snapshots, revocation), conflict rules, direct file transfers
   (with resume), and per-chat Partitions (quota + retention).
-- **Phase 7 (voice/video calls) is IN PROGRESS.** Media rides the existing
+- **Phase 7 (voice/video calls) is IN PROGRESS — voice and video are both
+  complete; only screen share remains.** Media rides the existing
   encrypted channel (Opus audio + VP8 video in `media` envelopes). **Voice
   calls are fully working** — codec, mic/speaker, signaling, and the
-  in-call UI are all committed (steps 1–4). **Video is working through
-  signaling** (steps 5–7: VP8 codec + camera capture/display + multi-media
-  negotiation with graceful degradation + VP8 frame transport, all
-  headless-tested) — a call can carry voice, video, or both. **The video
-  UI and screen-share remain** — see §6 and the Phase 7 section of
+  in-call UI are all committed (steps 1–4). **Video calls are fully
+  working** (steps 5–8: VP8 codec + camera capture/display + multi-media
+  negotiation with graceful degradation + VP8 frame transport + in-call
+  preview panes with a local self-view, all headless-tested) — a call
+  carries voice, video, or both, and the UI shows both video feeds. **Only
+  screen share (step 9) remains** — see §6 and the Phase 7 section of
   `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
@@ -62,7 +64,7 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
   attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
   NOT to use aiortc — the audio path is ours, not a media stack.
-- Tests: **31 files, 234 tests, ALL GREEN** (verified 2026-11-30). Run:
+- Tests: **31 files, 243 tests, ALL GREEN** (verified 2026-11-30). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)
@@ -120,7 +122,7 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   renders whatever the sink last held, so the delay is imperceptible at
   10 fps.
 
-### Call-signaling gotchas (learned 2026-11-30, for Phase 7 video)
+### Call-signaling + video-UI gotchas (learned 2026-11-30, for Phase 7 video)
 
 - **`_submit` (fire-and-forget) used to swallow coroutine exceptions
   silently** — a `NameError`/`AttributeError` inside `_start_call`
@@ -150,6 +152,27 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   offer→reject cycle completes in ms, so `_wait(state == "calling")` can
   miss the state. Gate on monotonic signals instead (e.g. the reject
   envelope appearing in the fake conn's `sent` list), then assert.
+
+Video-UI specific (step 8):
+
+- **PySide6 type quirks:** `QImage.scaled()` returns a `QImage`, but
+  `QLabel.setPixmap()` needs a `QPixmap` — wrap with
+  `QPixmap.fromImage(...)`. And a `QLabel` with no pixmap returns a *null*
+  `QPixmap` object, **not** `None` — assert `.isNull()`, not `is None`.
+  `img.scaled(w, h, int, int)` with raw ints also fails; pass the
+  `Qt.AspectRatioMode`/`Qt.TransformationMode` enum values (or a `QSize`).
+- **Don't name a widget method `update()`** — it shadows `QWidget.update`
+  (the repaint primitive) and breaks rendering. The pane's sink-poll
+  method is `refresh(sink)`.
+- **The video pane reads the codec's fixed frame size**
+  (`VIDEO_WIDTH`×`VIDEO_HEIGHT` from `app.core.video`) to validate the
+  byte length before building a `QImage`; `av`/`numpy` are hard deps so
+  that import is safe in the UI.
+- **`call_video_changed` is emitted for both on and off** — `True` when the
+  video leg starts (caller in `_offer_call`, callee in `_incoming_call`)
+  and `False` on trim/end. The UI's pane visibility keys off `_video_on`
+  plus the call state, so a missing `True` emit leaves the panes hidden
+  even in a live video call.
 
 ## 3. Crypto stack (LOCKED — do not change)
 
@@ -248,8 +271,10 @@ the card's address → `Peer.host`/`port`.
   hangup` (return bool "accepted"), `set_call_mute`, `drop_call` (auto-called
   on `_on_closed`), plus read-only `voice_available()`, `video_available()`,
   `call_state(fp)`, `call_muted(fp)`, `call_media(fp)` (the list of media
-  types the call is carrying), `call_video_on(fp)`, and `call_video_sink(fp)`
-  (the remote `VideoSink` for the UI to poll on a timer).
+  types the call is carrying), `call_video_on(fp)`, `call_video_sink(fp)`
+  (the remote `VideoSink` for the UI to poll on a timer), and
+  `call_local_video_sink(fp)` (the local self-view `VideoSink` the camera
+  callback feeds directly with raw frames).
   Incoming `media` envelopes are routed by `_handle_media` and **not**
   re-emitted on `message_received`. Methods: `start/stop`,
   `onboard/unlock/verify_pin`, `add_peer(card_text, host, port, psk)`,
@@ -324,6 +349,7 @@ the card's address → `Peer.host`/`port`.
 ## 5. Git history (newest first — top ~16; full log in git)
 
 ```
+2fac631 Add video call signaling: multi-media negotiation, degradation, frame transport (Phase 7, step 7)
 8c826de Add VP8 video codec + camera capture layer for video calls (Phase 7, steps 5-6)
 173b68f Wire the in-call UI and make call signaling thread-safe (Phase 7, step 4)
 26ab847 Refresh docs for Phase 7 voice progress (codec, I/O, signaling done)
@@ -333,11 +359,8 @@ a015b49 Add voice-call signaling over the encrypted channel (Phase 7, step 3)
 6f60337 Refresh documentation to match completed Phases 0-6
 b1ead91 Add screen share configuration with frame rate and bitrate controls
 95b4d42 Add video call message infrastructure
-296bc96 Add partition storage, transfer resume, and mirror sync
-c6128d0 Document direct file transfer behavior
-43c8e9e Add recipient-approved direct file transfers
-... (older: settings polish, identity/UI polish, LAN presence, mirror sync,
-     second-device mirror, SQLite archive, MVP)
+... (older: partition, file transfers, settings polish, identity/UI polish,
+     LAN presence, mirror sync, second-device mirror, SQLite archive, MVP)
 ```
 
 `main` is pushed to `origin` and local/remote are in sync (as of
@@ -404,11 +427,29 @@ stale.
    legacy voice-only peer, stale-frame drops (7 tests in
    `tests/test_video_call.py`; suite at 234).
 
-   **Remaining:** (h) **video UI** — remote + local preview panes in the
-   call panel (timer-poll `call_video_sink`), Video button enablement
-   (`video_available`), wiring `call_video_changed` into the ChatView
-   call panel; then (i) **screen share** over the same media path. See
-   the Phase 7 section of `docs/PLAN.md`.
+   **Done (committed) — video UI (step 8):** each call dict gains a local
+   preview sink (`lsink`) the camera callback feeds with raw frames, and a
+   new `call_local_video_sink(fp)` accessor sits beside
+   `call_video_sink(fp)`. `ChatView` now has two `_VideoPane` widgets
+   (the peer's video + a "you" self-view) above the call-panel controls; a
+   100 ms `QTimer` polls the call's sinks and each pane repaints only when
+   the sink's seq or frozen flag changes (a `QImage` from the 320×180 RGB
+   bytes, scaled to a `QPixmap`; "waiting for video…" until the first
+   frame, "video paused" when frozen). Panes appear when the call carries
+   video — self-view from `calling`/`offered`, remote from `in_call` — and
+   both hide (timer stops, panes reset) on `call_video_changed(fp, False)`
+   (trimmed to voice or ended). `AppCore` now also emits
+   `call_video_changed(fp, True)` when the video leg starts (offer/incoming),
+   and `MainWindow` wires that signal to the ChatView. The **Video call**
+   button is enabled when OpenCV is present (install-hint tooltip otherwise)
+   and starts the same offer/answer flow as voice. Theme styles for
+   `#video_pane`/`#video_caption` added. Verified headless, including a
+   red-frame render check of the pane pixmap (9 tests in
+   `tests/test_chat_view.py`; suite at 243).
+
+   **Remaining:** (i) **screen share** over the same media path (the
+   `screen_share_*` messages are already scaffolded). See the Phase 7
+   section of `docs/PLAN.md`.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.
