@@ -11,6 +11,28 @@ python3.13 -m venv .venv
 .venv/bin/python -m app.main   # launch the app
 ```
 
+### Optional: voice calls
+
+Voice calling needs [PyAudio](https://pypi.org/project/PyAudio/), which in
+turn needs the **PortAudio** C library. It's an optional extra so the core
+app installs everywhere; enable it with `pip install .[calls]`.
+
+```bash
+# macOS
+brew install portaudio
+.venv/bin/pip install ".[calls]"
+
+# Debian/Ubuntu
+sudo apt install libportaudio2
+.venv/bin/pip install ".[calls]"
+
+# Windows
+.venv/bin/pip install ".[calls]"   # the wheel bundles PortAudio
+```
+
+Without it, the app runs normally and the call controls simply report that
+calls are unavailable.
+
 ## First launch (onboarding)
 
 1. Set a PIN (6–8 digits) — or skip it (the app warns that your identity

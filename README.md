@@ -61,12 +61,14 @@ encrypted channel.
 | 4 — Conflict rules | Append-only messages; primary-authored, revision-ordered shared state | ✅ Done |
 | 5 — Direct file transfers | Recipient-approved offers, ordered chunks with SHA-256 verification, resume after a dropped connection, in-session transfer manager | ✅ Done |
 | 6 — Per-chat Partitions | Opt-in encrypted file storage per conversation, per-chat quota + retention, both-sides browsing and recipient-approved retrieval | ✅ Done |
-| 7 — Voice & video calls | Not started — wire format scaffolded; call buttons appear (disabled) while connected | ⏳ Next |
+| 7 — Voice & video calls | In progress — Opus codec, mic capture/speaker playback, and call signaling (offer/answer/reject/hangup + audio frames) all ride the encrypted channel; in-call UI and video remain | 🚧 In progress |
 
-**What's next:** Phase 7 — voice calls carried over the existing encrypted
-channel (Opus audio inside `media` envelopes), then video. Call controls in
-the chat header are visible while connected and clearly marked unavailable
-until the media transport lands.
+**What's next (Phase 7):** voice calls carried over the existing encrypted
+channel (Opus audio inside `media` envelopes — no WebRTC). Done: the Opus
+codec, microphone/speaker adapters, and the offer→answer→in-call→hang-up
+state machine, all verified headless. Next: the in-call UI (mute, answer,
+reject, hang-up) wired into the chat buttons, then video and screen share
+over the same path. Call controls stay hidden while disconnected.
 
 The full roadmap and back-burner ideas live in
 [docs/PLAN.md](docs/PLAN.md).

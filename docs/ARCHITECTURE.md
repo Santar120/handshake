@@ -69,6 +69,8 @@ Rules that keep the layers honest:
 | `partition.py` | `PartitionStore` — optional per-conversation file storage under `partitions/`. One directory per peer; each file is written with a small JSON header + an AES-256-GCM-encrypted blob (vault key when a PIN is set). Enforces a per-conversation byte quota and optional age-based retention (expired files are dropped on the next listing). Quota eviction candidates are surfaced to the caller, never silently deleted. |
 | `paths.py` | Where data lives: `~/.config/handshake/` (or `$HANDSHAKE_HOME` in tests). `vault.json` + `archive/`. |
 | `addresses.py` | LAN IP detection and "best address" selection for the Identity Card. |
+| `audio.py` | (Phase 7) `OpusCodec` — encode/decode 20 ms Opus frames (48 kHz mono s16) via PyAV's `av.codec` API, plus a streaming `Resampler` (device rate → 48 kHz and back). No WebRTC; this is the whole codec path. |
+| `audio_io.py` | (Phase 7) `Microphone` (capture thread: native-rate input → resample to 48 kHz → 20 ms frames to a callback) and `Speaker` (bounded-queue worker: 48 kHz → device rate → output, drops oldest on overrun). Wraps the **optional** PyAudio backend; `is_available()` is False and everything degrades gracefully without it (`pip install .[calls]`). |
 
 ### app/protocol
 
@@ -77,7 +79,7 @@ Rules that keep the layers honest:
 | `handshake.py` | The HELLO / HELLO_ACK exchange (PROTOCOL.md §4–5): build/verify signed hellos, reject reasons, and `derive_session` → (session key, key check, two nonce prefixes). Symmetric — works whether A dials B or B dials A. |
 | `channel.py` | `EncryptedChannel` — ChaCha20-Poly1305 framing with per-direction monotonic counters (PROTOCOL.md §6). Enforces in-order frames (replay/reorder protection within a session). |
 | `frames.py` | Length-prefixed frame codec (`FrameReader`) and the HELLO / HELLO_REJECT wire messages. |
-| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (`text` / `typing` / `control` / `media` / `sync_state`), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes cover liveness (`ping`/`pong`), lifecycle (`connect`/`disconnect`/`rotate`), mirroring (`mirror`, `mirror_request`, `sync_request`/`sync_event`/`sync_ack`/`sync_done`), direct file transfers (`file_offer`/`accept`/`reject`/`chunk`/`complete`/`error`/`resume`), and Partition listing/retrieval (`partition_*`). Media subtypes (`media_offer`/`answer`/`reject`, `screen_share_*`) are scaffolded for Phase 7. |
+| `messages.py` | `Envelope` — the JSON payload inside an encrypted frame: `type` (`text` / `typing` / `control` / `media` / `sync_state`), `sender`, `seq`, `ts`, `id` (the GRID), `payload`. Control subtypes cover liveness (`ping`/`pong`), lifecycle (`connect`/`disconnect`/`rotate`), mirroring (`mirror`, `mirror_request`, `sync_request`/`sync_event`/`sync_ack`/`sync_done`), direct file transfers (`file_offer`/`accept`/`reject`/`chunk`/`complete`/`error`/`resume`), and Partition listing/retrieval (`partition_*`). Media subtypes carry voice calls (Phase 7, active): `offer`/`answer`/`reject`/`hangup`/`data` (base64 Opus + mute + seq_offset) plus `screen_share_*` (scaffolded). Voice `offer`/`answer` carry an explicit `action` + a versioned `profile`, not SDP. |
 | `states.py` | The connection state machine: `DISCONNECTED → CONNECTING → HANDSHAKE → CONNECTED → CLOSING → DISCONNECTED`. |
 
 ### app/net
@@ -93,7 +95,7 @@ Rules that keep the layers honest:
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls — visible while connected, disabled with a "not available yet" tooltip until Phase 7 lands). The only UI file that talks to `AppCore` directly. |
+| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls — visible while connected, disabled with a "not available yet" tooltip). Voice signaling already lives in `AppCore` (Phase 7, step 3); wiring these buttons to it is the next step, and video/screen-share are still scaffolded. |
 | `settings_dialog.py` | General settings (port, address, theme), export/import backup, separate device-local presence and auto-connect controls, and a Mirrors subpage: generate/revoke the pairing key, list trusted mirrors with per-mirror connection and queued-delivery status, and revoke a mirror. |
 | `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
@@ -248,12 +250,24 @@ identity card. Receiving an opt-in beacon updates the peer's presence
 re-dials recently-seen, already-added peers only.
 ```
 
+### Voice call (Phase 7)
+
+```
+Caller: send_call_offer -> mic/speaker start, send media "offer", state
+        "calling" -> peer "answer" -> "in_call"; audio frames (20 ms Opus)
+        stream both ways as media "data".
+Callee: media "offer" -> start mic/speaker, state "offered" -> user accepts
+        (send_call_answer) -> "in_call"; or rejects (media "reject").
+Either: "hangup" or a dropped connection (drop_call via _on_closed) ->
+        "ended"; mic/speaker stop. call_state_changed drives the UI.
+```
+
 ## Where things connect (the seams)
 
 | Seam | Mechanism |
 | --- | --- |
 | UI → AppCore | Direct method calls (`send_text`, `connect`, …). Safe: they just submit coroutines to the loop. |
-| AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`. Emitted from the loop thread; Qt marshals them to the UI thread. |
+| AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`, `call_state_changed`. Emitted from the loop thread; Qt marshals them to the UI thread. |
 | AppCore → asyncio | `core._run(coro)` = `run_coroutine_threadsafe` + wait. The UI thread blocks briefly; the loop thread does the I/O. |
 | net → AppCore | Plain callbacks passed at construction: `on_message`, `on_state`, `on_closed` (wrapped by `Dialer`/`Listener` to add the peer fingerprint). |
 | Vault key → everything | The vault key (from the PIN, or stored) is handed to `Archive` (per-message + sync-outbox AES-GCM), to `PartitionStore` (per-file AES-GCM), and used to encrypt/decrypt identity bundles. It never leaves `app/core`. |

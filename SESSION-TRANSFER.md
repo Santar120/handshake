@@ -1,7 +1,7 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-29. Working tree clean, `main` at `b1ead91`,
+> Last updated: 2026-11-29. Working tree clean, `main` at `a015b49`,
 > **pushed to origin** (local and GitHub in sync).
 
 ## 1. What this project is
@@ -14,9 +14,10 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   (one-time + first-run pairing), continuous mirroring (roster, event sync,
   signed snapshots, revocation), conflict rules, direct file transfers
   (with resume), and per-chat Partitions (quota + retention).
-- **Next is Phase 7 — voice/video calls.** Decided approach: media rides
-  the existing encrypted channel (Opus audio in `media` envelopes) — see
-  the Phase 7 section of `docs/PLAN.md`.
+- **Phase 7 (voice/video calls) is IN PROGRESS.** Media rides the existing
+  encrypted channel (Opus audio in `media` envelopes). Steps 1–3 are
+  committed (codec, mic/speaker, signaling); the in-call UI + video remain —
+  see §6 and the Phase 7 section of `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
@@ -39,15 +40,17 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - venv at `.venv` in workspace root. **Always use `.venv/bin/python`.**
   `python` is NOT on PATH.
 - Declared deps (`pyproject.toml`): PySide6, cryptography, argon2-cffi,
-  qrcode, Pillow. Installed in the venv: PySide6 6.12.0, cryptography
-  50.0.2, argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0, pytest 9.2.0,
-  shiboken6 6.12.0.
+  qrcode, Pillow, and for Phase 7 voice **`av>=19` + `numpy>=1.26`**
+  (Opus encode/decode + resampling; both ship binary wheels for
+  macOS/Windows/Linux). PyAudio is an **optional extra**:
+  `pip install .[calls]` (needs the PortAudio C library on macOS/Linux;
+  Windows wheels bundle it). Installed in the venv: PySide6 6.12.0,
+  cryptography 50.0.2, argon2-cffi 25.1.0, qrcode 8.2, Pillow 13.0.0,
+  pytest 9.2.0, shiboken6 6.12.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
-  attempt): aiortc 1.17.0, av 19.0.2, numpy 2.5.5, pyaudio 0.2.14,
-  pylibsrtp 1.1.0. For Phase 7 we decided NOT to use aiortc — the audio
-  work should declare only what it needs (likely `av` + `pyaudio`) in
-  `pyproject.toml`.
-- Tests: **25 files, 174 tests, ALL GREEN** (verified 2026-11-29). Run:
+  attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
+  NOT to use aiortc — the audio path is ours, not a media stack.
+- Tests: **~28 files, 202 tests, ALL GREEN** (verified 2026-11-29). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)
@@ -159,7 +162,12 @@ the card's address → `Peer.host`/`port`.
   `peer_discovered(str,str,str,int,str)`, `discovery_stopped()`,
   `mirror_received(str)`, `mirror_requested(str)`,
   `file_offer_received(str,object)`, `file_transfer_updated(str,str,str)`,
-  `partition_listing_received(str,object)`. Methods: `start/stop`,
+  `partition_listing_received(str,object)`, `call_state_changed(str,str)`
+  (Phase 7: peer fp + one of calling/offered/in_call/ended). Voice-call
+  methods: `send_call_offer/answer/reject/hangup`, `set_call_mute`,
+  `drop_call` (auto-called on `_on_closed`); incoming `media` envelopes are
+  routed by `_handle_media` and **not** re-emitted on `message_received`.
+  Methods: `start/stop`,
   `onboard/unlock/verify_pin`, `add_peer(card_text, host, port, psk)`,
   `remove_peer(fp_display)`, `connect/disconnect/is_connected(fp_display)`,
   `send_text` (returns the envelope for local echo; archives the sender's
@@ -211,8 +219,9 @@ the card's address → `Peer.host`/`port`.
   name only (no fingerprint), a connected/disconnected pill, a single
   Connect or Disconnect button (whichever applies), and the Voice /
   Video / Screen-share call buttons — visible only while connected and
-  currently **disabled with a "not available yet" tooltip** (Phase 7 will
-  enable them). A file button opens the transfer picker; sent file offers
+  still **disabled with a "not available yet" tooltip**. Voice signaling is
+  built in `AppCore` (Phase 7, step 3) but the in-call UI that would enable
+  these buttons is the next step; video/screen-share are still scaffolded. A file button opens the transfer picker; sent file offers
   and transfer status surface via the transfer manager. Right-click a
   bubble → Copy message / Copy time / Details… (sender, full time, type,
   sequence, message ID, sender fingerprint).
@@ -258,17 +267,27 @@ stale.
 
 1. **Phase 7 — Voice and video calls.** Decided approach: media rides the
    **existing encrypted channel** — Opus audio (20 ms frames @ 48 kHz
-   mono) sent as `media` envelopes, with signaling reusing the scaffolded
-   `media_offer`/`media_answer`/`media_reject` messages. **No WebRTC/DTLS/
-   ICE, no extra ports** — the session key from the normal handshake stays
-   the only key, so all media is end-to-end encrypted like text. An earlier
-   attempt to wire in WebRTC/aiortc was **abandoned** (broke the build; a
-   broken copy is preserved in a local `git stash`, not in history) because
-   it would have introduced a second, non-locked crypto path.
-   Suggested small steps: (a) standalone audio capture→Opus→playback
-   module + headless unit test; (b) voice call lifecycle + in-call UI;
-   (c) video after voice is stable. See PLAN.md Phase 7 and the av/
-   pyaudio gotchas in §2.
+   mono) sent as `media` envelopes. **No WebRTC/DTLS/ICE, no extra ports** —
+   the session key from the normal handshake stays the only key, so all
+   media is end-to-end encrypted like text. An earlier attempt to wire in
+   WebRTC/aiortc was **abandoned** (broke the build; a broken copy is
+   preserved in a local `git stash`, not in history) because it would have
+   introduced a second, non-locked crypto path.
+
+   **Done (committed):** (a) `app/core/audio.py` — Opus codec + streaming
+   resampler; (b) `app/core/audio_io.py` — microphone capture + speaker
+   playback (PyAudio, an optional `.[calls]` extra); (c) **call signaling**
+   in `AppCore` — `media_offer`/`media_answer`/`media_reject`/`hangup`/
+   `data` ride the channel through a 4-state machine (calling/offered/
+   in_call/ended) with a `call_state_changed` signal, verified headless (a
+   440 Hz tone round-trips caller→callee at ~0.99 correlation). Note the
+   `media_offer`/`answer` `sdp` field was replaced by `action`+`profile`.
+   See `app/protocol/messages.py`, `app/core/appcore.py`, and PROTOCOL.md
+   §"Media messages".
+   **Remaining:** (d) the in-call UI — wire mute/answer/reject/hang-up into
+   the (currently disabled) chat call buttons, drive state from
+   `call_state_changed`, add explicit microphone permission; (e) video after
+   voice is stable, then screen share over the same path.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.
