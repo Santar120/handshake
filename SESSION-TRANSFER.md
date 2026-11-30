@@ -1,7 +1,7 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-30 (tip `70875d6`, pushed; working tree clean,
+> Last updated: 2026-11-30 (tip `9ec3d53`, pushed; working tree clean,
 > local and GitHub in sync). **Phase 7 voice and video calls are both
 > complete through the UI** — voice (steps 1–4) and video (steps 5–8: VP8
 > codec + camera/display + multi-media negotiation with graceful
@@ -360,6 +360,7 @@ the card's address → `Peer.host`/`port`.
 ## 5. Git history (newest first — top ~16; full log in git)
 
 ```
+9ec3d53 Record media-quality design discussion; pause screen-share signaling
 70875d6 Plan: record user-selectable media quality refinement (simple/advanced)
 34e36af Add the screen capture layer for screen sharing (Phase 7, screen step 1)
 3f1f0f0 Plan friend-group relays: shared presence + auto relay discovery
