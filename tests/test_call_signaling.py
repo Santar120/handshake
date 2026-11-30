@@ -3,9 +3,11 @@
 A fake audio backend (``_FakeAudio``) replaces the real ``audio_io`` so no
 microphone or speakers are touched: the fake mic synthesises a continuous
 440 Hz tone at 48 kHz and the fake speaker records the decoded PCM. Two
-AppCore instances are "connected" by a pair of fake connections that deliver
-each sent envelope inline to the peer's ``_on_message`` (the way the real
-encrypted connection would).
+AppCore instances each run a **real asyncio loop on their own thread** (like
+the production AppCore); a pair of fake connections delivers each sent
+envelope to the peer's ``_on_message`` — the same cross-thread,
+signal-emitting path the real encrypted connection uses, so the tests also
+exercise the thread-safety of the call state machine.
 """
 
 from __future__ import annotations
@@ -39,7 +41,6 @@ class _FakeMic:
         self.amp = amp
         self._running = threading.Event()
         self._thread: threading.Thread | None = None
-        self.frames_emitted = 0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -54,7 +55,6 @@ class _FakeMic:
             vals = [int(self.amp * math.sin(2 * math.pi * self.hz * (i + k) / self.rate))
                     for k in range(960)]
             i += 960
-            self.frames_emitted += 1
             self._on_frame(struct.pack("<960h", *vals))
             time.sleep(0.02)
 
@@ -109,23 +109,24 @@ class _FakeAudio:
 # Core wiring
 # ---------------------------------------------------------------------------
 def _make_core(tmp_path: Path, alias: str, fake_audio: _FakeAudio) -> AppCore:
+    """A real AppCore with a vault, an audio backend, and its own background
+    asyncio loop — but no networking (dialer/listener stay None)."""
     core = AppCore()
     core.vault = Vault.create(tmp_path / f"vault_{alias}.json", new_identity(alias), None)
     core.archive = Archive(core.vault._key, tmp_path / f"archive_{alias}")
     core.dialer = None
     core.listener = None
     core._audio_mod = fake_audio
-
-    def _run(coro):
-        return asyncio.run(coro)
-
-    core._run = _run  # type: ignore[method-assign]
+    t = threading.Thread(target=core._run_loop, name=f"core-loop-{alias}", daemon=True)
+    t.start()
+    assert core._ready.wait(timeout=5), "core loop did not start"
     return core
 
 
 class _Conn:
-    """A connection whose sends are delivered inline to the peer's
-    ``_on_message`` (models the real encrypted channel without sockets)."""
+    """A connection whose sends are delivered (synchronously) to the peer's
+    ``_on_message`` — the way the real encrypted connection routes them,
+    including the cross-thread hand-off."""
 
     def __init__(self, owner: AppCore, owner_fp: str, other: AppCore, other_fp: str):
         self.owner = owner
@@ -157,6 +158,19 @@ def _link(tmp_path: Path, available: bool = True):
     return a, b, a_fp, b_fp, a_conn, b_conn
 
 
+def _wait(cond, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _state(core: AppCore, fp: str) -> str | None:
+    return core.call_state(fp)
+
+
 def _tone_fit(x: np.ndarray, rate: int = 48000, hz: float = 440.0) -> tuple[float, float]:
     """Least-squares fit of a hz sine (any phase) to x; return (amplitude,
     correlation). A clean round-tripped tone fits tightly."""
@@ -174,73 +188,79 @@ def _tone_fit(x: np.ndarray, rate: int = 48000, hz: float = 440.0) -> tuple[floa
 # ---------------------------------------------------------------------------
 # State machine
 # ---------------------------------------------------------------------------
-def test_call_state_machine_offer_answer_hangup(tmp_path: Path):
+def test_call_state_machine_offer_answer_hangup(qapp, tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
     a_states: list = []
     b_states: list = []
-    a.call_state_changed.connect(lambda fp, s: a_states.append((fp, s)))
-    b.call_state_changed.connect(lambda fp, s: b_states.append((fp, s)))
+    a.call_state_changed.connect(lambda fp, st: a_states.append((fp, st)))
+    b.call_state_changed.connect(lambda fp, st: b_states.append((fp, st)))
 
-    assert a.send_call_offer(b_fp) is not None
-    assert a._calls[b_fp]["state"] == "calling"
-    assert b._calls[a_fp]["state"] == "offered"
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "calling")
+    assert _wait(lambda: _state(b, a_fp) == "offered")
 
-    assert b.send_call_answer(a_fp) is not None
-    assert a._calls[b_fp]["state"] == "in_call"
-    assert b._calls[a_fp]["state"] == "in_call"
+    assert b.send_call_answer(a_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "in_call")
+    assert _wait(lambda: _state(b, a_fp) == "in_call")
 
-    assert a.send_call_hangup(b_fp) is not None
-    assert b_fp not in a._calls
-    assert a_fp not in b._calls
+    assert a.send_call_hangup(b_fp) is True
+    assert _wait(lambda: _state(a, b_fp) is None)
+    assert _wait(lambda: _state(b, a_fp) is None)
+    # Signals recorded the expected progression on each side (delivered via
+    # the Qt queue once the event loop spins).
+    from tests.conftest import spin_until
+
+    spin_until(qapp, lambda: [st for _, st in a_states] == ["calling", "in_call", "ended"])
+    spin_until(qapp, lambda: [st for _, st in b_states] == ["offered", "in_call", "ended"])
     assert a_states[-1] == (b_fp, "ended")
     assert b_states[-1] == (a_fp, "ended")
-    # Signals recorded the expected progression on each side.
-    assert [s for _, s in a_states] == ["calling", "in_call", "ended"]
-    assert [s for _, s in b_states] == ["offered", "in_call", "ended"]
 
 
 def test_call_reject_terminates_caller(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
-    a.send_call_offer(b_fp)
-    assert a._calls[b_fp]["state"] == "calling"
-    assert b._calls[a_fp]["state"] == "offered"
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "calling")
+    assert _wait(lambda: _state(b, a_fp) == "offered")
 
-    assert b.send_call_reject(a_fp, reason="busy") is not None
-    assert a_fp not in b._calls
-    assert b_fp not in a._calls  # caller observed the reject
+    assert b.send_call_reject(a_fp, reason="busy") is True
+    assert _wait(lambda: _state(b, a_fp) is None)
+    assert _wait(lambda: _state(a, b_fp) is None)  # caller observed the reject
 
 
 def test_duplicate_offer_rejected(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
-    a.send_call_offer(b_fp)
-    assert a.send_call_offer(b_fp) is None  # already active
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "calling")
     errs: list = []
     a.error.connect(errs.append)
-    a.send_call_offer(b_fp)
+    assert a.send_call_offer(b_fp) is False  # already active
     assert any("already active" in e for e in errs)
     a.send_call_hangup(b_fp)
-    b.send_call_hangup(a_fp)
+    assert _wait(lambda: _state(a, b_fp) is None)
 
 
 def test_stale_answer_ignored(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
-    assert a_fp not in b._calls
+    assert _state(b, a_fp) is None
     env = Envelope.media_answer(a_fp, 1, "voice", "opus/48k/mono/20ms", initiator=True)
     b._on_message(a_fp, env)  # no call in flight: must be ignored, not crash
-    assert a_fp not in b._calls
+    time.sleep(0.05)
+    assert _state(b, a_fp) is None
 
 
 def test_media_not_leaked_to_generic_message_received(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
     received: list = []
     b.message_received.connect(lambda fp, env: received.append(env))
-    a.send_call_offer(b_fp)
-    b.send_call_answer(a_fp)
-    # Wait a moment for a couple of data frames to flow.
-    deadline = time.time() + 3
-    while time.time() < deadline and b_conn.data_count() < 2:
-        time.sleep(0.01)
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(b, a_fp) == "offered")
+    assert b.send_call_answer(a_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "in_call" and _state(b, a_fp) == "in_call")
+    # Let a couple of audio frames flow.
+    assert _wait(lambda: b_conn.data_count() >= 2)
     a.send_call_hangup(b_fp)
+    assert _wait(lambda: _state(a, b_fp) is None)
+    time.sleep(0.05)
     assert received == []  # media is consumed by the call handler, not the chat
 
 
@@ -251,8 +271,8 @@ def test_offer_fails_without_audio(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path, available=False)
     errs: list = []
     a.error.connect(errs.append)
-    assert a.send_call_offer(b_fp) is None
-    assert b_fp not in a._calls
+    assert a.send_call_offer(b_fp) is False
+    assert _state(a, b_fp) is None
     assert any("PyAudio" in e for e in errs)
 
 
@@ -261,7 +281,7 @@ def test_offer_fails_when_not_connected(tmp_path: Path):
     a._connection_for = lambda fp: None  # type: ignore
     errs: list = []
     a.error.connect(errs.append)
-    assert a.send_call_offer(b_fp) is None
+    assert a.send_call_offer(b_fp) is False
     assert any("not connected" in e for e in errs)
 
 
@@ -270,18 +290,14 @@ def test_offer_fails_when_not_connected(tmp_path: Path):
 # ---------------------------------------------------------------------------
 def test_call_data_roundtrip_opus(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
-    a.send_call_offer(b_fp)
-    b.send_call_answer(a_fp)
-    assert a._calls[b_fp]["state"] == "in_call"
-    assert b._calls[a_fp]["state"] == "in_call"
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(b, a_fp) == "offered")
+    assert b.send_call_answer(a_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "in_call" and _state(b, a_fp) == "in_call")
 
     b_speaker = b._calls[a_fp]["speaker"]
     # Wait until Bob has played back a decent amount of Alice's tone.
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        if sum(len(x) for x in b_speaker.records) >= 20 * 960 * 2:
-            break
-        time.sleep(0.02)
+    assert _wait(lambda: sum(len(x) for x in b_speaker.records) >= 20 * 960 * 2, timeout=15)
     a.send_call_hangup(b_fp)
 
     total = np.frombuffer(b"".join(b_speaker.records), dtype="<i2").astype(np.float64)
@@ -293,23 +309,17 @@ def test_call_data_roundtrip_opus(tmp_path: Path):
 
 def test_call_mute_stops_outbound(tmp_path: Path):
     a, b, a_fp, b_fp, a_conn, b_conn = _link(tmp_path)
-    a.send_call_offer(b_fp)
-    b.send_call_answer(a_fp)
+    assert a.send_call_offer(b_fp) is True
+    assert _wait(lambda: _state(b, a_fp) == "offered")
+    assert b.send_call_answer(a_fp) is True
+    assert _wait(lambda: _state(a, b_fp) == "in_call" and _state(b, a_fp) == "in_call")
 
-    deadline = time.time() + 5
-    while time.time() < deadline and a_conn.data_count() < 3:
-        time.sleep(0.02)
-    assert a_conn.data_count() >= 3
-
+    assert _wait(lambda: a_conn.data_count() >= 3)
     assert a.set_call_mute(b_fp, True)
     frozen = a_conn.data_count()
     time.sleep(0.3)
     assert a_conn.data_count() == frozen  # muted: nothing new transmitted
 
-    a.set_call_mute(b_fp, False)
-    deadline = time.time() + 5
-    while time.time() < deadline and a_conn.data_count() <= frozen:
-        time.sleep(0.02)
-    assert a_conn.data_count() > frozen  # unmuted: resumes
+    assert a.set_call_mute(b_fp, False)
+    assert _wait(lambda: a_conn.data_count() > frozen)  # unmuted: resumes
     a.send_call_hangup(b_fp)
-    b.send_call_hangup(a_fp)

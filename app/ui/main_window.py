@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
+    QDialog,
     QFrame,
     QFileDialog,
     QHBoxLayout,
@@ -45,6 +46,7 @@ from ..protocol.states import ConnState
 from .add_peer_dialog import AddPeerDialog
 from .chat_settings_dialog import ChatSettingsDialog
 from .partition_dialog import PartitionDialog
+from .screen_share_config_dialog import ScreenShareConfigDialog
 from .transfer_manager_dialog import TransferManagerDialog
 from .identity_card_widget import IdentityCardWidget
 from .rotate_dialog import RotateKeysDialog, RotateResultDialog
@@ -89,6 +91,9 @@ class ChatView(QWidget):
         self._peer_fp: str | None = None
         self._peer_alias = ""
         self._last_day: str | None = None
+        # Current voice-call state for this peer (None / calling / offered /
+        # in_call), driven by AppCore's call_state_changed signal.
+        self._call_state: str | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -110,10 +115,8 @@ class ChatView(QWidget):
         self._disconnect_btn.setObjectName("danger")
         self._disconnect_btn.clicked.connect(self._on_disconnect)
         self._voice_call_btn = QPushButton("Voice call")
-        self._voice_call_btn.setEnabled(False)
-        self._voice_call_btn.setToolTip(
-            "Voice calling is not available yet."
-        )
+        self._voice_call_btn.setObjectName("primary")
+        self._voice_call_btn.clicked.connect(self._on_voice_call)
         self._voice_call_btn.hide()
         self._video_call_btn = QPushButton("Video call")
         self._video_call_btn.setEnabled(False)
@@ -137,6 +140,34 @@ class ChatView(QWidget):
         hlayout.addWidget(self._video_call_btn)
         hlayout.addWidget(self._screen_share_btn)
         root.addWidget(header)
+
+        # -- voice-call panel (shown while a call is active) ---------------
+        self._call_panel = QFrame()
+        self._call_panel.setObjectName("card")
+        call_layout = QHBoxLayout(self._call_panel)
+        call_layout.setContentsMargins(12, 8, 12, 8)
+        self._call_status = QLabel("Calling…")
+        self._call_status.setObjectName("call_status")
+        self._call_answer_btn = QPushButton("Answer")
+        self._call_answer_btn.setObjectName("primary")
+        self._call_answer_btn.clicked.connect(self._on_call_answer)
+        self._call_reject_btn = QPushButton("Reject")
+        self._call_reject_btn.setObjectName("danger")
+        self._call_reject_btn.clicked.connect(self._on_call_reject)
+        self._call_mute_btn = QPushButton("Mute")
+        self._call_mute_btn.setCheckable(True)
+        self._call_mute_btn.toggled.connect(self._on_call_mute)
+        self._call_hangup_btn = QPushButton("Hang up")
+        self._call_hangup_btn.setObjectName("danger")
+        self._call_hangup_btn.clicked.connect(self._on_call_hangup)
+        call_layout.addWidget(self._call_status)
+        call_layout.addStretch(1)
+        call_layout.addWidget(self._call_answer_btn)
+        call_layout.addWidget(self._call_reject_btn)
+        call_layout.addWidget(self._call_mute_btn)
+        call_layout.addWidget(self._call_hangup_btn)
+        self._call_panel.hide()
+        root.addWidget(self._call_panel)
 
         # -- messages -------------------------------------------------------
         self._scroll = QScrollArea()
@@ -171,6 +202,15 @@ class ChatView(QWidget):
         self._peer_alias = peer.alias
         self._title.setText(peer.alias)
         self._last_day = None
+        # Re-sync the call panel with any call already active for this peer
+        # (e.g. switching back to the chat while a call is in progress).
+        self._call_state = self._core.call_state(peer.fingerprint_display)
+        self._call_mute_btn.blockSignals(True)
+        self._call_mute_btn.setChecked(
+            self._call_state is not None
+            and self._core.call_muted(peer.fingerprint_display)
+        )
+        self._call_mute_btn.blockSignals(False)
         # clear messages (keep the trailing stretch at index 0)
         while self._msg_layout.count() > 1:
             item = self._msg_layout.takeAt(0)
@@ -216,9 +256,9 @@ class ChatView(QWidget):
             self._voice_call_btn.hide()
             self._video_call_btn.hide()
             self._screen_share_btn.hide()
+            self._call_panel.hide()
             return
         connected = self._core.is_connected(self._peer_fp)
-        self._voice_call_btn.setVisible(connected)
         self._video_call_btn.setVisible(connected)
         self._screen_share_btn.setVisible(connected)
         if connected:
@@ -231,9 +271,95 @@ class ChatView(QWidget):
             self._status_pill.setObjectName("pill_bad")
             self._connect_btn.show()
             self._disconnect_btn.hide()
+        # The voice button is hidden while a call is active (the call panel
+        # takes over) and only enabled when the audio backend is present.
+        self._voice_call_btn.setVisible(connected and self._call_state is None)
+        voice_available = self._core.voice_available()
+        self._voice_call_btn.setEnabled(voice_available)
+        self._voice_call_btn.setToolTip(
+            "Start a voice call"
+            if voice_available
+            else "Voice calls need PyAudio (pip install .[calls])."
+        )
+        self._update_call_panel(connected)
         # Force style refresh.
         self._status_pill.style().unpolish(self._status_pill)
         self._status_pill.style().polish(self._status_pill)
+
+    # -- voice call UI ------------------------------------------------------
+    def on_call_state(self, fp: str, state: str) -> None:
+        if fp != self._peer_fp:
+            return
+        self._call_state = None if state == "ended" else state
+        if state == "ended":
+            self._call_mute_btn.blockSignals(True)
+            self._call_mute_btn.setChecked(False)
+            self._call_mute_btn.blockSignals(False)
+        self._refresh_status()
+
+    def _update_call_panel(self, connected: bool) -> None:
+        state = self._call_state
+        if not connected or state is None:
+            self._call_panel.hide()
+            return
+        self._call_panel.show()
+        if state == "calling":
+            self._call_status.setText("Calling…")
+            self._call_answer_btn.hide()
+            self._call_reject_btn.hide()
+            self._call_mute_btn.hide()
+            self._call_hangup_btn.setText("Cancel")
+            self._call_hangup_btn.show()
+        elif state == "offered":
+            self._call_status.setText(
+                f"Incoming call from {self._peer_alias or 'a peer'}"
+            )
+            self._call_answer_btn.show()
+            self._call_reject_btn.show()
+            self._call_mute_btn.hide()
+            self._call_hangup_btn.hide()
+        else:  # in_call
+            self._call_status.setText("In call")
+            self._call_answer_btn.hide()
+            self._call_reject_btn.hide()
+            self._call_mute_btn.show()
+            self._call_hangup_btn.setText("Hang up")
+            self._call_hangup_btn.show()
+            self._call_mute_btn.blockSignals(True)
+            self._call_mute_btn.setChecked(self._core.call_muted(self._peer_fp))
+            self._call_mute_btn.blockSignals(False)
+            self._sync_mute_label()
+
+    def _sync_mute_label(self) -> None:
+        self._call_mute_btn.setText(
+            "Unmute" if self._call_mute_btn.isChecked() else "Mute"
+        )
+
+    def _on_voice_call(self) -> None:
+        if self._peer_fp is None or self._call_state is not None:
+            return
+        self._core.send_call_offer(self._peer_fp)
+
+    def _on_call_answer(self) -> None:
+        if self._peer_fp is None:
+            return
+        self._core.send_call_answer(self._peer_fp)
+
+    def _on_call_reject(self) -> None:
+        if self._peer_fp is None:
+            return
+        self._core.send_call_reject(self._peer_fp)
+
+    def _on_call_hangup(self) -> None:
+        if self._peer_fp is None:
+            return
+        self._core.send_call_hangup(self._peer_fp)
+
+    def _on_call_mute(self, checked: bool) -> None:
+        if self._peer_fp is None:
+            return
+        if self._core.set_call_mute(self._peer_fp, checked):
+            self._sync_mute_label()
 
     def _add_bubble(self, env: Envelope) -> None:
         mine = self._core.identity is not None and env.sender == self._core.identity.fingerprint_display
@@ -511,6 +637,7 @@ class MainWindow(QMainWindow):
         core.state_changed.connect(self._on_state)
         core.message_received.connect(self._on_message)
         core.connection_lost.connect(self._on_lost)
+        core.call_state_changed.connect(self._on_call_state)
         core.error.connect(self._on_error)
         core.peer_discovered.connect(self._on_peer_discovered)
         core.peers_changed.connect(self.refresh_peers)
@@ -942,6 +1069,9 @@ class MainWindow(QMainWindow):
     def _on_lost(self, fp: str, reason: str) -> None:
         self.refresh_peers()
         self._chat_view.on_lost(fp, reason)
+
+    def _on_call_state(self, fp: str, state: str) -> None:
+        self._chat_view.on_call_state(fp, state)
 
     def _on_error(self, message: str) -> None:
         self._status.showMessage(message, 8000)

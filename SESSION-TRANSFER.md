@@ -1,8 +1,10 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-29. Working tree clean, `main` at `a015b49`,
-> **pushed to origin** (local and GitHub in sync).
+> Last updated: 2026-11-29. Working tree clean, `main` pushed to origin
+> (local and GitHub in sync). Voice calls (Phase 7, steps 1–4) are
+> committed and working; video + screen-share are the remaining Phase 7
+> items.
 
 ## 1. What this project is
 
@@ -15,9 +17,10 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   signed snapshots, revocation), conflict rules, direct file transfers
   (with resume), and per-chat Partitions (quota + retention).
 - **Phase 7 (voice/video calls) is IN PROGRESS.** Media rides the existing
-  encrypted channel (Opus audio in `media` envelopes). Steps 1–3 are
-  committed (codec, mic/speaker, signaling); the in-call UI + video remain —
-  see §6 and the Phase 7 section of `docs/PLAN.md`.
+  encrypted channel (Opus audio in `media` envelopes). **Voice calls are
+  fully working** — codec, mic/speaker, signaling, and the in-call UI are
+  all committed (steps 1–4); only video + screen-share remain — see §6 and
+  the Phase 7 section of `docs/PLAN.md`.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
@@ -50,7 +53,7 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
 - **Also installed but NOT declared** (left over from the abandoned WebRTC
   attempt, deliberately unused): aiortc 1.17.0, pylibsrtp 1.1.0. We decided
   NOT to use aiortc — the audio path is ours, not a media stack.
-- Tests: **~28 files, 202 tests, ALL GREEN** (verified 2026-11-29). Run:
+- Tests: **~28 files, 208 tests, ALL GREEN** (verified 2026-11-29). Run:
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q`
 
 ### Audio library gotchas (learned 2026-11-29, for Phase 7)
@@ -164,10 +167,14 @@ the card's address → `Peer.host`/`port`.
   `file_offer_received(str,object)`, `file_transfer_updated(str,str,str)`,
   `partition_listing_received(str,object)`, `call_state_changed(str,str)`
   (Phase 7: peer fp + one of calling/offered/in_call/ended). Voice-call
-  methods: `send_call_offer/answer/reject/hangup`, `set_call_mute`,
-  `drop_call` (auto-called on `_on_closed`); incoming `media` envelopes are
-  routed by `_handle_media` and **not** re-emitted on `message_received`.
-  Methods: `start/stop`,
+  methods (all **non-blocking** — they schedule on the loop via `_submit`,
+  never wait, so the UI/loop never deadlock; mic/speaker setup runs on a
+  worker thread via `asyncio.to_thread` so the OS permission prompt can't
+  freeze anything): `send_call_offer/answer/reject/hangup` (return bool
+  "accepted"), `set_call_mute`, `drop_call` (auto-called on `_on_closed`),
+  plus read-only `voice_available()`, `call_state(fp)`, `call_muted(fp)`.
+  Incoming `media` envelopes are routed by `_handle_media` and **not**
+  re-emitted on `message_received`. Methods: `start/stop`,
   `onboard/unlock/verify_pin`, `add_peer(card_text, host, port, psk)`,
   `remove_peer(fp_display)`, `connect/disconnect/is_connected(fp_display)`,
   `send_text` (returns the envelope for local echo; archives the sender's
@@ -218,13 +225,16 @@ the card's address → `Peer.host`/`port`.
   resume (sender archives its own messages). Chat header shows the peer's
   name only (no fingerprint), a connected/disconnected pill, a single
   Connect or Disconnect button (whichever applies), and the Voice /
-  Video / Screen-share call buttons — visible only while connected and
-  still **disabled with a "not available yet" tooltip**. Voice signaling is
-  built in `AppCore` (Phase 7, step 3) but the in-call UI that would enable
-  these buttons is the next step; video/screen-share are still scaffolded. A file button opens the transfer picker; sent file offers
-  and transfer status surface via the transfer manager. Right-click a
-  bubble → Copy message / Copy time / Details… (sender, full time, type,
-  sequence, message ID, sender fingerprint).
+  Video / Screen-share call buttons (visible only while connected).
+  **Voice is live**: the button starts a call (disabled with an explanatory
+  tooltip when the PyAudio backend is absent) and, during a call, a call
+  panel takes over showing Calling…/Cancel, incoming Answer/Reject, or
+  Mute/Hang up — all driven by `AppCore`'s `call_state_changed`. The
+  video/screen-share buttons are still disabled with a "not available yet"
+  tooltip until their transports land. A file button opens the transfer
+  picker; sent file offers and transfer status surface via the transfer
+  manager. Right-click a bubble → Copy message / Copy time / Details…
+  (sender, full time, type, sequence, message ID, sender fingerprint).
 - **`AddPeerDialog`**: `card_edit`, `host_edit`, `port_edit`, `psk_edit`;
   `_validate_card()` pre-fills host/port from the parsed card (user can
   override); `peer_fields()` → `(card_text, host, port, psk)`.
@@ -274,20 +284,27 @@ stale.
    preserved in a local `git stash`, not in history) because it would have
    introduced a second, non-locked crypto path.
 
-   **Done (committed):** (a) `app/core/audio.py` — Opus codec + streaming
-   resampler; (b) `app/core/audio_io.py` — microphone capture + speaker
-   playback (PyAudio, an optional `.[calls]` extra); (c) **call signaling**
-   in `AppCore` — `media_offer`/`media_answer`/`media_reject`/`hangup`/
-   `data` ride the channel through a 4-state machine (calling/offered/
-   in_call/ended) with a `call_state_changed` signal, verified headless (a
-   440 Hz tone round-trips caller→callee at ~0.99 correlation). Note the
-   `media_offer`/`answer` `sdp` field was replaced by `action`+`profile`.
-   See `app/protocol/messages.py`, `app/core/appcore.py`, and PROTOCOL.md
-   §"Media messages".
-   **Remaining:** (d) the in-call UI — wire mute/answer/reject/hang-up into
-   the (currently disabled) chat call buttons, drive state from
-   `call_state_changed`, add explicit microphone permission; (e) video after
-   voice is stable, then screen share over the same path.
+   **Done (committed) — voice is fully working:** (a) `app/core/audio.py`
+   — Opus codec + streaming resampler; (b) `app/core/audio_io.py` —
+   microphone capture + speaker playback (PyAudio, an optional `.[calls]`
+   extra); (c) **call signaling** in `AppCore` — `media_offer`/
+   `media_answer`/`media_reject`/`hangup`/`data` ride the channel through a
+   4-state machine (calling/offered/in_call/ended) with a
+   `call_state_changed` signal, verified headless (a 440 Hz tone round-
+   trips caller→callee at ~0.99 correlation); (d) **in-call UI** — the
+   Voice call button + a call panel (Calling…/Cancel, Answer/Reject,
+   Mute/Hang up) driven by `call_state_changed`. Threading note: all
+   `send_call_*` are non-blocking (`_submit`, never wait from the loop — a
+   blocking `.result()` from the loop thread deadlocks it, which an earlier
+   draft had), and mic/speaker setup runs via `asyncio.to_thread` so the OS
+   microphone-permission prompt (the "explicit permission"; macOS has no
+   pre-check API) never freezes the window or the loop. The `media_offer`/
+   `answer` `sdp` field was replaced by `action`+`profile`. See
+   `app/protocol/messages.py`, `app/core/appcore.py`, `app/ui/main_window.py`,
+   and PROTOCOL.md §"Media messages".
+   **Remaining:** (e) video after voice is stable — camera permission,
+   frame capture, an efficient codec carried the same way, and rendering —
+   then screen share over the same media path.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.

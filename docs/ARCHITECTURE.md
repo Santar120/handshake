@@ -95,7 +95,7 @@ Rules that keep the layers honest:
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls — visible while connected, disabled with a "not available yet" tooltip). Voice signaling already lives in `AppCore` (Phase 7, step 3); wiring these buttons to it is the next step, and video/screen-share are still scaffolded. |
+| `main_window.py` | `MainWindow` (shell: peer list with live connection/presence indicators, identity page, status bar, sidebar toggle) + `ChatView` (bubbles, date dividers, right-click menu, send box, transfer button, and the voice/video/screen-share call controls). The **Voice call** button is live (Phase 7): enabled while connected when the audio backend is present, and a call panel driven by `call_state_changed` shows Calling…/Cancel, incoming Answer/Reject, and Mute/Hang up. Video and screen-share buttons stay visible-while-connected but disabled with a "not available yet" tooltip until their transports land. |
 | `settings_dialog.py` | General settings (port, address, theme), export/import backup, separate device-local presence and auto-connect controls, and a Mirrors subpage: generate/revoke the pairing key, list trusted mirrors with per-mirror connection and queued-delivery status, and revoke a mirror. |
 | `onboarding.py` | First-run choice: create an identity with an optional PIN, or mirror a primary using its address and pairing key. |
 | `lock_screen.py` / `screen_lock.py` | Unlock dialog at startup; re-lock when the OS screen locks. |
@@ -253,14 +253,24 @@ re-dials recently-seen, already-added peers only.
 ### Voice call (Phase 7)
 
 ```
-Caller: send_call_offer -> mic/speaker start, send media "offer", state
-        "calling" -> peer "answer" -> "in_call"; audio frames (20 ms Opus)
-        stream both ways as media "data".
-Callee: media "offer" -> start mic/speaker, state "offered" -> user accepts
-        (send_call_answer) -> "in_call"; or rejects (media "reject").
+Caller: send_call_offer (non-blocking: schedules _offer_call on the loop)
+        -> mic/speaker start on a worker thread (OS permission prompt never
+           blocks UI or loop) -> send media "offer", state "calling"
+        -> peer "answer" -> "in_call"; 20 ms Opus frames stream both ways
+           as media "data" (mic thread encodes; loop thread decodes to the
+           speaker queue).
+Callee: media "offer" -> _incoming_call (worker-thread setup) -> "offered"
+        -> user accepts (send_call_answer -> "in_call") or rejects
+        (media "reject" -> "ended").
 Either: "hangup" or a dropped connection (drop_call via _on_closed) ->
-        "ended"; mic/speaker stop. call_state_changed drives the UI.
+        "ended"; mic/speaker stop. call_state_changed drives the ChatView
+        call panel (Cancel / Answer+Reject / Mute+Hang up).
 ```
+
+All public `send_call_*` methods are non-blocking: they validate on the
+caller thread and schedule via `_submit` (never wait from the loop thread,
+so nothing deadlocks). The microphone callback sends via the blocking
+`_run` — safe because it runs on the capture thread, never the loop.
 
 ## Where things connect (the seams)
 
@@ -268,7 +278,7 @@ Either: "hangup" or a dropped connection (drop_call via _on_closed) ->
 | --- | --- |
 | UI → AppCore | Direct method calls (`send_text`, `connect`, …). Safe: they just submit coroutines to the loop. |
 | AppCore → UI | Qt signals: `state_changed`, `message_received`, `connection_lost`, `error`, `peers_changed`, `presence_changed`, `settings_changed`, `peer_discovered`, `discovery_stopped`, `mirror_received`, `mirror_requested`, `file_offer_received`, `file_transfer_updated`, `partition_listing_received`, `call_state_changed`. Emitted from the loop thread; Qt marshals them to the UI thread. |
-| AppCore → asyncio | `core._run(coro)` = `run_coroutine_threadsafe` + wait. The UI thread blocks briefly; the loop thread does the I/O. |
+| AppCore → asyncio | `core._run(coro)` = `run_coroutine_threadsafe` + wait. The UI thread blocks briefly; the loop thread does the I/O. `core._submit(coro)` is the fire-and-forget sibling (never waits) — used by voice calls so the UI/loop never block on call setup; mic/speaker setup additionally runs via `asyncio.to_thread` so the OS permission prompt can't stall anything. |
 | net → AppCore | Plain callbacks passed at construction: `on_message`, `on_state`, `on_closed` (wrapped by `Dialer`/`Listener` to add the peer fingerprint). |
 | Vault key → everything | The vault key (from the PIN, or stored) is handed to `Archive` (per-message + sync-outbox AES-GCM), to `PartitionStore` (per-file AES-GCM), and used to encrypt/decrypt identity bundles. It never leaves `app/core`. |
 | Session key → channel | Derived per connection in `handshake.derive_session`; lives only in that `EncryptedChannel` instance. |

@@ -204,16 +204,22 @@ a local git stash, not in the history.)
       trips caller→callee→caller with 0.99 correlation (no WebRTC). The
       `media_offer`/`answer` `sdp` field is replaced by an explicit
       `action` + `profile` (the old pair were byte-identical and ambiguous).
-- [ ] **Voice call UI + lifecycle polish**: wire the in-call controls
-      (mute, answer, reject, hang up) into the call buttons, drive
-      connected/disconnected from `call_state_changed`, and add explicit
-      microphone permission before capture starts.
+- [x] **Voice call UI + lifecycle polish**: the Voice call button starts a
+      call when connected (and is disabled with an explanatory tooltip when
+      the PyAudio backend is absent); an in-call panel driven by
+      `call_state_changed` shows Calling…/Cancel, incoming Answer/Reject,
+      and Mute + Hang up. All call sends are non-blocking (scheduled on the
+      app's loop, never waited on from the UI or the loop — no deadlocks),
+      and microphone/speaker setup runs on a worker thread so the OS
+      microphone-permission prompt (the explicit permission on
+      macOS/Windows; macOS offers no pre-check API) never freezes the
+      window. A dropped connection tears the call down (`drop_call`).
 - [ ] **Video after voice is stable**: camera permission, frame capture,
       an efficient codec carried the same way, and rendering. Screen
       share reuses the same media path (`screen_share_*` messages are
-      already scaffolded). Call controls remain hidden while
-      disconnected and are shown disabled with a "not available yet"
-      tooltip until the transport lands.
+      already scaffolded). The Video/Screen-share buttons stay hidden
+      while disconnected and disabled with a "not available yet" tooltip
+      until that lands.
 
 ## Back burner (recorded, not scheduled)
 

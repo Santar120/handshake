@@ -847,6 +847,11 @@ class AppCore(QObject):
     # Call states, emitted via ``call_state_changed``:
     #   caller:  (none) -> calling -> in_call -> ended
     #   callee:  (none) -> offered -> in_call -> ended   (or -> ended on reject)
+    # Threading: the public send_* methods are NON-BLOCKING — they validate
+    # on the caller thread and schedule the real work on the asyncio loop via
+    # _submit (never .result()-wait from the loop, so nothing deadlocks).
+    # Microphone/speaker setup runs on a worker thread (asyncio.to_thread)
+    # so the OS mic-permission prompt never freezes the UI or the loop.
     def _audio(self):
         """Return the audio backend module (real ``audio_io`` or an injected
         fake). The real module is imported lazily so the app loads even when
@@ -861,12 +866,39 @@ class AppCore(QObject):
         """True when the audio backend reports an available PyAudio device."""
         return self._audio().is_available()
 
+    def voice_available(self) -> bool:
+        """Public: can this device do voice calls (PyAudio present)?"""
+        return self._media_call_available()
+
+    def call_state(self, fp: str) -> str | None:
+        """Public: current call state for ``fp`` (or None if no call)."""
+        call = self._calls.get(fp)
+        return call["state"] if call else None
+
+    def call_muted(self, fp: str) -> bool:
+        """Public: is outbound audio currently muted for ``fp``?"""
+        call = self._calls.get(fp)
+        return bool(call and call.get("muted"))
+
+    def _submit(self, coro) -> None:
+        """Schedule a coroutine on the loop and do NOT wait for it.
+
+        Safe from any thread (UI, loop, or worker): it only schedules.
+        (The blocking ``_run`` must never be awaited from the loop thread —
+        that would deadlock the loop on itself.)
+        """
+        if self._loop is None:
+            coro.close()
+            raise RuntimeError("AppCore not started")
+        asyncio.run_coroutine_threadsafe(coro, self._loop)
+
     def _start_call(self, fp: str, *, initiator: bool, state: str) -> bool:
         """Bring up capture/playback for a call with ``fp`` in ``state``.
 
         Returns True on success (and does not emit — the caller decides the
         signal). Idempotent per peer. Fails (cleaning up) when the audio
-        backend or a device is unavailable.
+        backend or a device is unavailable. May trigger the OS microphone
+        permission prompt, so it should run on a worker thread, not the UI.
         """
         if self._calls.get(fp) is not None:
             return True
@@ -895,6 +927,22 @@ class AppCore(QObject):
         }
         return True
 
+    def _end_call(self, fp: str) -> None:
+        call = self._calls.pop(fp, None)
+        if call is None:
+            return
+        for stopper in (call.get("mic"), call.get("speaker")):
+            if stopper is not None:
+                try:
+                    stopper.stop()
+                except Exception:
+                    pass
+        self.call_state_changed.emit(fp, "ended")
+
+    async def _end_call_task(self, fp: str) -> None:
+        """End a call without blocking the loop (stream stop can join)."""
+        await asyncio.to_thread(self._end_call, fp)
+
     def _on_call_frame(self, frame: bytes) -> None:
         """Microphone callback (capture thread): encode and send each frame
         to every live call (audio flows both ways during the call)."""
@@ -920,6 +968,8 @@ class AppCore(QObject):
         if conn is None:
             return
         try:
+            # Runs on the capture thread (never the loop thread), so the
+            # blocking _run is safe here.
             self._run(self._send_envelope(conn, env))
         except Exception:
             pass
@@ -942,85 +992,114 @@ class AppCore(QObject):
         if call["speaker"] is not None:
             call["speaker"].write(pcm)
 
-    def send_call_offer(self, fp: str) -> Envelope | None:
-        """Initiate a voice call: start local capture/playback, send the
-        offer, and enter the "calling" state (-> "in_call" once answered)."""
-        if self._calls.get(fp) is not None:
-            self.error.emit("a call with that peer is already active")
-            return None
-        conn = self._connection_for(fp)
-        if conn is None:
-            self.error.emit("not connected to that peer")
-            return None
-        if not self._media_call_available():
-            self.error.emit("voice calls need PyAudio (pip install .[calls])")
-            return None
-        if not self._start_call(fp, initiator=True, state="calling"):
-            return None
+    # -- async call work (runs on the loop thread) ------------------------
+    async def _offer_call(self, fp: str) -> None:
+        ok = await asyncio.to_thread(
+            self._start_call, fp, initiator=True, state="calling"
+        )
+        if not ok:
+            return
         self.call_state_changed.emit(fp, "calling")
-        assert self.identity is not None
+        conn = self._connection_for(fp)
+        if conn is None or self.identity is None:
+            await self._end_call_task(fp)
+            return
         env = Envelope.media_offer(
             self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
             initiator=True,
         )
         try:
-            self._run(self._send_envelope(conn, env))
+            await self._send_envelope(conn, env)
         except Exception as exc:
-            self._end_call(fp)
+            await self._end_call_task(fp)
             self.error.emit(f"call offer failed: {exc}")
-            return None
-        return env
 
-    def send_call_answer(self, fp: str) -> Envelope | None:
-        """Accept an incoming call (UI "Answer" button): enter "in_call"
-        and send the answer."""
+    async def _incoming_call(self, fp: str) -> None:
+        ok = await asyncio.to_thread(
+            self._start_call, fp, initiator=False, state="offered"
+        )
+        if not ok:
+            self.send_call_reject(fp, reason="no-audio")
+            self.call_state_changed.emit(fp, "ended")
+            return
+        self.call_state_changed.emit(fp, "offered")
+
+    async def _answer_call(self, fp: str, conn) -> None:
         call = self._calls.get(fp)
-        conn = self._connection_for(fp)
-        if call is None or conn is None:
-            return None
-        if call["state"] != "offered":
-            return None
+        if call is None or call["state"] != "offered" or self.identity is None:
+            return
         call["state"] = "in_call"
-        assert self.identity is not None
         env = Envelope.media_answer(
             self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
             initiator=call["initiator"],
         )
         try:
-            self._run(self._send_envelope(conn, env))
+            await self._send_envelope(conn, env)
         except Exception as exc:
             self.error.emit(f"call answer failed: {exc}")
         self.call_state_changed.emit(fp, "in_call")
-        return env
 
-    def send_call_reject(self, fp: str, reason: str = "busy") -> Envelope | None:
-        """Decline an incoming call."""
-        conn = self._connection_for(fp)
-        if conn is None:
-            return None
-        assert self.identity is not None
-        env = Envelope.media_reject(self.identity.fingerprint_display, 0, reason)
-        try:
-            self._run(self._send_envelope(conn, env))
-        except Exception:
-            pass
-        self._end_call(fp)
-        return env
+    async def _reject_call(self, fp: str, reason: str, conn) -> None:
+        if self.identity is not None:
+            env = Envelope.media_reject(self.identity.fingerprint_display, 0, reason)
+            try:
+                await self._send_envelope(conn, env)
+            except Exception:
+                pass
+        await self._end_call_task(fp)
 
-    def send_call_hangup(self, fp: str) -> Envelope | None:
-        """Hang up a call in any live state; tell the peer."""
-        if self._calls.get(fp) is None:
-            return None
-        conn = self._connection_for(fp)
-        assert self.identity is not None
+    async def _hangup_call(self, fp: str, conn) -> None:
+        if self._calls.get(fp) is None or self.identity is None:
+            return
         env = Envelope.media_hangup(self.identity.fingerprint_display, 0)
         if conn is not None:
             try:
-                self._run(self._send_envelope(conn, env))
+                await self._send_envelope(conn, env)
             except Exception:
                 pass
-        self._end_call(fp)
-        return env
+        await self._end_call_task(fp)
+
+    # -- public (non-blocking) call API for the UI -------------------------
+    def send_call_offer(self, fp: str) -> bool:
+        """Initiate a voice call. Returns True when the call is being set up
+        (the UI then follows ``call_state_changed``); False when refused
+        upfront (not connected, already in a call, or no audio backend)."""
+        if self._calls.get(fp) is not None:
+            self.error.emit("a call with that peer is already active")
+            return False
+        if self._connection_for(fp) is None:
+            self.error.emit("not connected to that peer")
+            return False
+        if not self._media_call_available():
+            self.error.emit("voice calls need PyAudio (pip install .[calls])")
+            return False
+        self._submit(self._offer_call(fp))
+        return True
+
+    def send_call_answer(self, fp: str) -> bool:
+        """Accept an incoming call (UI "Answer"): -> in_call, send answer."""
+        call = self._calls.get(fp)
+        conn = self._connection_for(fp)
+        if call is None or conn is None or call["state"] != "offered":
+            return False
+        self._submit(self._answer_call(fp, conn))
+        return True
+
+    def send_call_reject(self, fp: str, reason: str = "busy") -> bool:
+        """Decline an incoming call (UI "Reject")."""
+        conn = self._connection_for(fp)
+        if conn is None:
+            self._end_call(fp)
+            return False
+        self._submit(self._reject_call(fp, reason, conn))
+        return True
+
+    def send_call_hangup(self, fp: str) -> bool:
+        """Hang up a call in any live state; tell the peer."""
+        if self._calls.get(fp) is None:
+            return False
+        self._submit(self._hangup_call(fp, self._connection_for(fp)))
+        return True
 
     def set_call_mute(self, fp: str, muted: bool) -> bool:
         """Mute/unmute outbound audio for the call with ``fp``."""
@@ -1033,19 +1112,13 @@ class AppCore(QObject):
     def drop_call(self, fp: str) -> None:
         """Tear down a call locally without sending a hangup (the peer is
         gone — e.g. the connection was dropped)."""
-        self._end_call(fp)
-
-    def _end_call(self, fp: str) -> None:
-        call = self._calls.pop(fp, None)
-        if call is None:
+        if self._calls.get(fp) is None:
             return
-        for stopper in (call.get("mic"), call.get("speaker")):
-            if stopper is not None:
-                try:
-                    stopper.stop()
-                except Exception:
-                    pass
-        self.call_state_changed.emit(fp, "ended")
+        try:
+            self._submit(self._end_call_task(fp))
+        except RuntimeError:
+            # Loop already gone: clean up synchronously instead.
+            self._end_call(fp)
 
     def _handle_media(self, fp: str, env: Envelope) -> None:
         action = env.payload.get("action")
@@ -1058,11 +1131,9 @@ class AppCore(QObject):
                 self.send_call_reject(fp, reason="no-audio")
                 self.call_state_changed.emit(fp, "ended")
                 return
-            if not self._start_call(fp, initiator=False, state="offered"):
-                self.send_call_reject(fp, reason="no-audio")
-                self.call_state_changed.emit(fp, "ended")
-                return
-            self.call_state_changed.emit(fp, "offered")
+            # Start capture/playback off the loop (worker thread) and emit
+            # "offered" there.
+            self._submit(self._incoming_call(fp))
         elif action == "answer":
             # Caller path: we called, the peer answered -> go live. Do not
             # re-send an answer (send_call_answer is the callee/UI path).
@@ -1073,10 +1144,8 @@ class AppCore(QObject):
                 return
             call["state"] = "in_call"
             self.call_state_changed.emit(fp, "in_call")
-        elif action == "reject":
-            self._end_call(fp)
-        elif action == "hangup":
-            self._end_call(fp)
+        elif action in ("reject", "hangup"):
+            self._submit(self._end_call_task(fp))
         elif action == "data":
             try:
                 payload = b64_decode(env.payload["payload"])
@@ -1085,7 +1154,6 @@ class AppCore(QObject):
             self._deliver_call_frame(
                 fp, payload, muted=bool(env.payload.get("mute"))
             )
-
 
     async def _send_envelope(self, conn, env: Envelope) -> None:
         await conn.send_envelope(env)

@@ -61,14 +61,16 @@ encrypted channel.
 | 4 — Conflict rules | Append-only messages; primary-authored, revision-ordered shared state | ✅ Done |
 | 5 — Direct file transfers | Recipient-approved offers, ordered chunks with SHA-256 verification, resume after a dropped connection, in-session transfer manager | ✅ Done |
 | 6 — Per-chat Partitions | Opt-in encrypted file storage per conversation, per-chat quota + retention, both-sides browsing and recipient-approved retrieval | ✅ Done |
-| 7 — Voice & video calls | In progress — Opus codec, mic capture/speaker playback, and call signaling (offer/answer/reject/hangup + audio frames) all ride the encrypted channel; in-call UI and video remain | 🚧 In progress |
+| 7 — Voice & video calls | In progress — **voice calls are fully working** (codec, mic/speaker, signaling, in-call UI with mute/answer/reject/hang-up), all over the encrypted channel; video & screen share remain | 🚧 In progress |
 
 **What's next (Phase 7):** voice calls carried over the existing encrypted
-channel (Opus audio inside `media` envelopes — no WebRTC). Done: the Opus
-codec, microphone/speaker adapters, and the offer→answer→in-call→hang-up
-state machine, all verified headless. Next: the in-call UI (mute, answer,
-reject, hang-up) wired into the chat buttons, then video and screen share
-over the same path. Call controls stay hidden while disconnected.
+channel (Opus audio inside `media` envelopes — no WebRTC). Done and
+verified: the Opus codec, microphone/speaker adapters, the
+offer→answer→in-call→hang-up state machine, and the in-call UI. To enable
+calls on a machine, install the optional audio extra (`pip install .[calls]`,
+needs PortAudio on macOS/Linux); without it the app runs normally and the
+voice button explains why. Next: video, then screen share, over the same
+path. Call controls stay hidden while disconnected.
 
 The full roadmap and back-burner ideas live in
 [docs/PLAN.md](docs/PLAN.md).

@@ -86,22 +86,128 @@ def test_bubble_has_context_menu(qapp, tmp_path: Path):
     )
 
 
-def test_call_controls_only_show_when_connected_and_are_not_fake_enabled(
-    qapp, tmp_path: Path, monkeypatch
-):
+def test_call_controls_only_show_when_connected(qapp, tmp_path, monkeypatch):
     cv = _view(qapp, tmp_path)
     cv._peer_fp = PEER_FP
     monkeypatch.setattr(cv._core, "is_connected", lambda _fp: False)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
     cv._refresh_status()
     assert not cv._voice_call_btn.isVisible()
     assert not cv._video_call_btn.isVisible()
+    assert not cv._call_panel.isVisible()
 
     monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
     cv._refresh_status()
+    # Voice is real now: enabled when the audio backend is present.
     assert cv._voice_call_btn.isVisible()
+    assert cv._voice_call_btn.isEnabled()
     assert cv._video_call_btn.isVisible()
-    assert not cv._voice_call_btn.isEnabled()
+    # Video is still a placeholder (Phase 7 step 5) — stays disabled.
     assert not cv._video_call_btn.isEnabled()
+    assert not cv._call_panel.isVisible()
+
+
+def test_voice_button_disabled_when_audio_unavailable(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: False)
+    cv._refresh_status()
+    assert cv._voice_call_btn.isVisible()
+    assert not cv._voice_call_btn.isEnabled()
+
+
+def test_voice_button_starts_call(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    offered: list = []
+    monkeypatch.setattr(cv._core, "send_call_offer", lambda fp: offered.append(fp) or True)
+    cv._refresh_status()
+    cv._on_voice_call()
+    assert offered == [PEER_FP]
+
+
+def test_call_ui_offered_shows_answer_and_reject(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    cv._peer_alias = "Bob"
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    cv._refresh_status()
+    cv.on_call_state(PEER_FP, "offered")
+    qapp.processEvents()
+    assert cv._call_panel.isVisible()
+    assert "Incoming call" in cv._call_status.text()
+    assert cv._call_answer_btn.isVisible()
+    assert cv._call_reject_btn.isVisible()
+    assert not cv._call_mute_btn.isVisible()
+    assert not cv._voice_call_btn.isVisible()  # panel replaces the header button
+
+
+def test_call_ui_in_call_shows_mute_and_hangup(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    monkeypatch.setattr(cv._core, "call_muted", lambda _fp: False)
+    cv._refresh_status()
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    assert cv._call_panel.isVisible()
+    assert cv._call_status.text() == "In call"
+    assert cv._call_mute_btn.isVisible()
+    assert cv._call_hangup_btn.isVisible()
+    assert not cv._call_answer_btn.isVisible()
+    assert not cv._call_reject_btn.isVisible()
+
+
+def test_call_ui_button_handlers_talk_to_core(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    monkeypatch.setattr(cv._core, "call_muted", lambda _fp: False)
+    calls: list = []
+    monkeypatch.setattr(cv._core, "send_call_answer",
+                        lambda fp: calls.append(("answer", fp)) or True)
+    monkeypatch.setattr(cv._core, "send_call_reject",
+                        lambda fp, reason="busy": calls.append(("reject", fp, reason)) or True)
+    monkeypatch.setattr(cv._core, "send_call_hangup",
+                        lambda fp: calls.append(("hangup", fp)) or True)
+    monkeypatch.setattr(cv._core, "set_call_mute",
+                        lambda fp, muted: calls.append(("mute", fp, muted)) or True)
+    cv._refresh_status()
+    cv.on_call_state(PEER_FP, "offered")
+    cv._on_call_answer()
+    cv._on_call_reject()
+    cv.on_call_state(PEER_FP, "in_call")
+    cv._on_call_mute(True)
+    cv._on_call_hangup()
+    assert ("answer", PEER_FP) in calls
+    assert ("reject", PEER_FP, "busy") in calls
+    assert ("mute", PEER_FP, True) in calls
+    assert ("hangup", PEER_FP) in calls
+
+
+def test_call_ui_ended_restores_voice_button(qapp, tmp_path, monkeypatch):
+    cv = _view(qapp, tmp_path)
+    cv._peer_fp = PEER_FP
+    monkeypatch.setattr(cv._core, "is_connected", lambda _fp: True)
+    monkeypatch.setattr(cv._core, "voice_available", lambda: True)
+    monkeypatch.setattr(cv._core, "call_muted", lambda _fp: False)
+    cv._refresh_status()
+    assert cv._voice_call_btn.isVisible()
+    cv.on_call_state(PEER_FP, "in_call")
+    qapp.processEvents()
+    assert not cv._voice_call_btn.isVisible()
+    assert cv._call_panel.isVisible()
+    cv.on_call_state(PEER_FP, "ended")
+    qapp.processEvents()
+    assert cv._call_state is None
+    assert cv._voice_call_btn.isVisible()
+    assert not cv._call_panel.isVisible()
 
 
 def test_local_archive_preference_can_be_disabled_from_chat_settings(
