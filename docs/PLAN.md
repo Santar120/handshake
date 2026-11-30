@@ -277,6 +277,43 @@ a local git stash, not in the history.)
             backend. The Screen-share button stays hidden while disconnected
             and disabled with a "not available yet" tooltip until it lands.
 
+## Refinements (recorded, not yet scheduled)
+
+### User-selectable media quality (simple/advanced settings)
+
+Users should be able to choose the quality of what they *send* in calls and
+screen shares, so people on bad connections can trade quality for
+reliability. Record from the user's design direction (2026-11-30):
+
+- **Key insight**: resolution and bitrate are *coupled*, not independent
+  dials. At a fixed bitrate, raising the resolution gives each pixel fewer
+  bits, so the picture gets *blurrier* — lower resolution at the same
+  bitrate is often a sharper picture, and on a bad connection lowering the
+  resolution is usually what actually helps (fewer bits to deliver per
+  frame, less chance of dropped frames and freezes). So quality presets
+  must move **resolution and bitrate together**; a bitrate-only control
+  leaves the resolution mismatched. (Also: a full native-resolution stream
+  needs a big bitrate — 1080p60 wants several Mbps — so "native" is a
+  *high-end* option, not the default.)
+- **The codec is ready for it**: `Vp8Codec(width, height, bit_rate)`
+  already takes custom sizes, and screen capture already negotiates its
+  streaming size at `start()`. What's missing is the *UI* and the
+  per-user config plumbing.
+- **Simple view (default)**: three presets — **Low / Medium / High** —
+  each a tested (resolution, bitrate, fps) pair. **High** = 720p-class
+  ("HD"), which is the default. Plain labels, no jargon.
+- **Advanced view (toggle)**: pick resolution and bitrate (and fps)
+  independently, with a one-line hint that the two trade against each
+  other (higher resolution at the same bitrate = softer picture).
+- Quality settings are **local** (they describe what *I* send; the peer
+  just decodes whatever arrives) — no negotiation message needed, unlike
+  the media-type offer/answer. Persist per user, applied from the next
+  call / share onward.
+- The scaffolded `ScreenShareConfigDialog` already sketches frame-rate and
+  bitrate-tier choices; this refinement reshapes it (or a shared
+  settings section) into the simple/advanced two-view control above,
+  shared by video calls and screen share.
+
 ## Back burner (recorded, not scheduled)
 
 ### Opt-in friend-of-friend forwarding (optional expansion)
