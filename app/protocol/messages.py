@@ -12,7 +12,7 @@ from typing import Any
 TYPE_TEXT = "text"
 TYPE_TYPING = "typing"
 TYPE_CONTROL = "control"
-TYPE_MEDIA = "media"  # Phase 2+
+TYPE_MEDIA = "media"  # Phase 7 (voice active; screen share scaffolded)
 TYPE_SYNC_STATE = "sync_state"
 
 # Control subtypes
@@ -44,11 +44,26 @@ CTL_PARTITION_FETCH_ERROR = "partition_fetch_error"
 CTL_MEDIA_OFFER = "media_offer"
 CTL_MEDIA_ANSWER = "media_answer"
 CTL_MEDIA_REJECT = "media_reject"
+CTL_MEDIA_HANGUP = "hangup"
+CTL_MEDIA_DATA = "data"
+
+# Voice-call codec profile (no SDP — we carry media ourselves; see PLAN.md
+# Phase 7). "voice" = Opus mono 48 kHz, 20 ms frames.
+MEDIA_VOICE = "voice"
+VOICE_PROFILE = "opus/48k/mono/20ms"
 
 # Screen share subtypes
 CTL_SCREEN_SHARE_CONFIG = "screen_share_config"
 CTL_SCREEN_SHARE_START = "screen_share_start"
 CTL_SCREEN_SHARE_STOP = "screen_share_stop"
+
+
+def b64_encode(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def b64_decode(text: str) -> bytes:
+    return base64.b64decode(text)
 
 
 def new_message_id() -> str:
@@ -126,26 +141,30 @@ class Envelope:
 
     @classmethod
     def media_offer(
-        cls, sender: str, seq: int, media_type: str, sdp: str
+        cls, sender: str, seq: int, media_type: str, profile: str,
+        initiator: bool,
     ) -> "Envelope":
         return cls(
             type=TYPE_MEDIA,
             sender=sender,
             seq=seq,
             ts=time.time(),
-            payload={"type": media_type, "sdp": sdp},
+            payload={"action": "offer", "type": media_type, "profile": profile,
+                     "initiator": initiator},
         )
 
     @classmethod
     def media_answer(
-        cls, sender: str, seq: int, media_type: str, sdp: str
+        cls, sender: str, seq: int, media_type: str, profile: str,
+        initiator: bool,
     ) -> "Envelope":
         return cls(
             type=TYPE_MEDIA,
             sender=sender,
             seq=seq,
             ts=time.time(),
-            payload={"type": media_type, "sdp": sdp},
+            payload={"action": "answer", "type": media_type, "profile": profile,
+                     "initiator": initiator},
         )
 
     @classmethod
@@ -155,7 +174,34 @@ class Envelope:
             sender=sender,
             seq=seq,
             ts=time.time(),
-            payload={"type": "reject", "reason": reason},
+            payload={"action": "reject", "type": "media", "reason": reason},
+        )
+
+    @classmethod
+    def media_hangup(cls, sender: str, seq: int) -> "Envelope":
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"action": "hangup"},
+        )
+
+    @classmethod
+    def media_data(
+        cls, sender: str, seq: int, payload: bytes, *,
+        mute: bool = False, seq_offset: int = 0,
+    ) -> "Envelope":
+        """One 20 ms Opus packet of a live call, base64-encoded into the
+        envelope. ``mute`` carries a silence frame during mute; ``seq_offset``
+        is the sender's per-call frame counter (0-based)."""
+        return cls(
+            type=TYPE_MEDIA,
+            sender=sender,
+            seq=seq,
+            ts=time.time(),
+            payload={"action": "data", "payload": b64_encode(payload),
+                     "mute": mute, "seq_offset": seq_offset},
         )
 
     @classmethod

@@ -64,10 +64,14 @@ from ..protocol.messages import (
     CTL_PARTITION_LIST_REQUEST,
     CTL_PARTITION_FETCH,
     CTL_PARTITION_FETCH_ERROR,
+    CTL_MEDIA_HANGUP,
     TYPE_CONTROL,
+    TYPE_MEDIA,
     TYPE_SYNC_STATE,
     TYPE_TEXT,
     Envelope,
+    MEDIA_VOICE,
+    VOICE_PROFILE,
 )
 from ..protocol.states import ConnState
 
@@ -137,6 +141,9 @@ class AppCore(QObject):
     file_offer_received = Signal(str, object)
     file_transfer_updated = Signal(str, str, str)
     partition_listing_received = Signal(str, object)
+    # Voice calls (Phase 7). call_state_changed: (peer_fp_display, state)
+    # where state is one of "offered" / "in_call" / "ended".
+    call_state_changed = Signal(str, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -173,6 +180,14 @@ class AppCore(QObject):
         self._mirror_setup_signing_key: bytes | None = None
         self._mirror_setup_primary_host: str | None = None
         self._mirror_setup_primary_port: int | None = None
+        # Active voice calls, keyed by peer fingerprint display. Value is a
+        # small dict: {"state": ..., "initiator": bool, "muted": bool,
+        # "codec": OpusCodec|None, "mic": Microphone|None, "speaker":
+        # Speaker|None, "frame_seq": int}. Only one call per peer at a time.
+        self._calls: dict[str, dict] = {}
+        # The audio backend module (default: the real audio_io). Injectable so
+        # tests can substitute a fake that never touches real hardware.
+        self._audio_mod = None
         self._mirror_sync_task: asyncio.Task | None = None
         self._mirror_sync_requested = False
         self._mirror_sync_connect_all = False
@@ -827,6 +842,250 @@ class AppCore(QObject):
             if is_new:
                 self._queue_message_sync(fingerprint_display, env)
         return env
+
+    # -- voice calls (Phase 7) -------------------------------------------
+    # Call states, emitted via ``call_state_changed``:
+    #   caller:  (none) -> calling -> in_call -> ended
+    #   callee:  (none) -> offered -> in_call -> ended   (or -> ended on reject)
+    def _audio(self):
+        """Return the audio backend module (real ``audio_io`` or an injected
+        fake). The real module is imported lazily so the app loads even when
+        PyAudio is absent."""
+        if self._audio_mod is None:
+            from . import audio_io
+
+            self._audio_mod = audio_io
+        return self._audio_mod
+
+    def _media_call_available(self) -> bool:
+        """True when the audio backend reports an available PyAudio device."""
+        return self._audio().is_available()
+
+    def _start_call(self, fp: str, *, initiator: bool, state: str) -> bool:
+        """Bring up capture/playback for a call with ``fp`` in ``state``.
+
+        Returns True on success (and does not emit — the caller decides the
+        signal). Idempotent per peer. Fails (cleaning up) when the audio
+        backend or a device is unavailable.
+        """
+        if self._calls.get(fp) is not None:
+            return True
+        audio = self._audio()
+        from .audio import OpusCodec
+
+        codec = OpusCodec()
+        mic = audio.Microphone(self._on_call_frame)
+        speaker = audio.Speaker(codec=codec)
+        try:
+            mic.start()
+            speaker.start()
+        except Exception as exc:
+            mic.stop()
+            speaker.stop()
+            self.error.emit(f"voice call unavailable: {exc}")
+            return False
+        self._calls[fp] = {
+            "state": state,
+            "initiator": initiator,
+            "muted": False,
+            "codec": codec,
+            "mic": mic,
+            "speaker": speaker,
+            "frame_seq": 0,
+        }
+        return True
+
+    def _on_call_frame(self, frame: bytes) -> None:
+        """Microphone callback (capture thread): encode and send each frame
+        to every live call (audio flows both ways during the call)."""
+        for fp, call in list(self._calls.items()):
+            if call["state"] in ("calling", "in_call"):
+                self._send_call_frame(fp, call, frame)
+
+    def _send_call_frame(self, fp: str, call: dict, frame: bytes) -> None:
+        # While muted, keep the frame counter advancing but transmit nothing
+        # (the peer simply plays a gap). Cheaper and never leaks audio.
+        if call.get("muted"):
+            call["frame_seq"] += 1
+            return
+        if self.identity is None:
+            return
+        packet = call["codec"].encode_frame(frame)
+        env = Envelope.media_data(
+            self.identity.fingerprint_display, 0, packet,
+            mute=False, seq_offset=call["frame_seq"],
+        )
+        call["frame_seq"] += 1
+        conn = self._connection_for(fp)
+        if conn is None:
+            return
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception:
+            pass
+
+    def _deliver_call_frame(self, fp: str, payload: bytes, muted: bool = False) -> None:
+        """Decode an incoming Opus packet and queue it for playback.
+
+        Frames flagged ``muted`` carry silence; skip playback entirely (a
+        brief gap is inaudible in a live stream and cheaper than decoding).
+        """
+        call = self._calls.get(fp)
+        if call is None:
+            return
+        if muted:
+            return
+        try:
+            pcm = call["codec"].decode_frame(payload)
+        except Exception:
+            return
+        if call["speaker"] is not None:
+            call["speaker"].write(pcm)
+
+    def send_call_offer(self, fp: str) -> Envelope | None:
+        """Initiate a voice call: start local capture/playback, send the
+        offer, and enter the "calling" state (-> "in_call" once answered)."""
+        if self._calls.get(fp) is not None:
+            self.error.emit("a call with that peer is already active")
+            return None
+        conn = self._connection_for(fp)
+        if conn is None:
+            self.error.emit("not connected to that peer")
+            return None
+        if not self._media_call_available():
+            self.error.emit("voice calls need PyAudio (pip install .[calls])")
+            return None
+        if not self._start_call(fp, initiator=True, state="calling"):
+            return None
+        self.call_state_changed.emit(fp, "calling")
+        assert self.identity is not None
+        env = Envelope.media_offer(
+            self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
+            initiator=True,
+        )
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception as exc:
+            self._end_call(fp)
+            self.error.emit(f"call offer failed: {exc}")
+            return None
+        return env
+
+    def send_call_answer(self, fp: str) -> Envelope | None:
+        """Accept an incoming call (UI "Answer" button): enter "in_call"
+        and send the answer."""
+        call = self._calls.get(fp)
+        conn = self._connection_for(fp)
+        if call is None or conn is None:
+            return None
+        if call["state"] != "offered":
+            return None
+        call["state"] = "in_call"
+        assert self.identity is not None
+        env = Envelope.media_answer(
+            self.identity.fingerprint_display, 0, MEDIA_VOICE, VOICE_PROFILE,
+            initiator=call["initiator"],
+        )
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception as exc:
+            self.error.emit(f"call answer failed: {exc}")
+        self.call_state_changed.emit(fp, "in_call")
+        return env
+
+    def send_call_reject(self, fp: str, reason: str = "busy") -> Envelope | None:
+        """Decline an incoming call."""
+        conn = self._connection_for(fp)
+        if conn is None:
+            return None
+        assert self.identity is not None
+        env = Envelope.media_reject(self.identity.fingerprint_display, 0, reason)
+        try:
+            self._run(self._send_envelope(conn, env))
+        except Exception:
+            pass
+        self._end_call(fp)
+        return env
+
+    def send_call_hangup(self, fp: str) -> Envelope | None:
+        """Hang up a call in any live state; tell the peer."""
+        if self._calls.get(fp) is None:
+            return None
+        conn = self._connection_for(fp)
+        assert self.identity is not None
+        env = Envelope.media_hangup(self.identity.fingerprint_display, 0)
+        if conn is not None:
+            try:
+                self._run(self._send_envelope(conn, env))
+            except Exception:
+                pass
+        self._end_call(fp)
+        return env
+
+    def set_call_mute(self, fp: str, muted: bool) -> bool:
+        """Mute/unmute outbound audio for the call with ``fp``."""
+        call = self._calls.get(fp)
+        if call is None:
+            return False
+        call["muted"] = bool(muted)
+        return True
+
+    def drop_call(self, fp: str) -> None:
+        """Tear down a call locally without sending a hangup (the peer is
+        gone — e.g. the connection was dropped)."""
+        self._end_call(fp)
+
+    def _end_call(self, fp: str) -> None:
+        call = self._calls.pop(fp, None)
+        if call is None:
+            return
+        for stopper in (call.get("mic"), call.get("speaker")):
+            if stopper is not None:
+                try:
+                    stopper.stop()
+                except Exception:
+                    pass
+        self.call_state_changed.emit(fp, "ended")
+
+    def _handle_media(self, fp: str, env: Envelope) -> None:
+        action = env.payload.get("action")
+        if action == "offer":
+            if self._calls.get(fp) is not None:
+                # Already in a call with this peer: reject the duplicate.
+                self.send_call_reject(fp, reason="busy")
+                return
+            if not self._media_call_available():
+                self.send_call_reject(fp, reason="no-audio")
+                self.call_state_changed.emit(fp, "ended")
+                return
+            if not self._start_call(fp, initiator=False, state="offered"):
+                self.send_call_reject(fp, reason="no-audio")
+                self.call_state_changed.emit(fp, "ended")
+                return
+            self.call_state_changed.emit(fp, "offered")
+        elif action == "answer":
+            # Caller path: we called, the peer answered -> go live. Do not
+            # re-send an answer (send_call_answer is the callee/UI path).
+            call = self._calls.get(fp)
+            if call is None:
+                return  # stale answer (call already ended): ignore
+            if call["state"] != "calling":
+                return
+            call["state"] = "in_call"
+            self.call_state_changed.emit(fp, "in_call")
+        elif action == "reject":
+            self._end_call(fp)
+        elif action == "hangup":
+            self._end_call(fp)
+        elif action == "data":
+            try:
+                payload = b64_decode(env.payload["payload"])
+            except Exception:
+                return
+            self._deliver_call_frame(
+                fp, payload, muted=bool(env.payload.get("mute"))
+            )
+
 
     async def _send_envelope(self, conn, env: Envelope) -> None:
         await conn.send_envelope(env)
@@ -2359,6 +2618,12 @@ class AppCore(QObject):
                 self._mirror_request_device_public_keys.pop(fp, None)
                 self._mirror_request_addresses.pop(fp, None)
                 self.error.emit("mirror request has invalid device credentials")
+        elif env.type == TYPE_MEDIA:
+            if env.sender != fp:
+                self.error.emit("media sender did not match the peer")
+                return
+            self._handle_media(fp, env)
+            return
         self.message_received.emit(fp, env)
 
     def _receive_sync_event(self, fp: str, env: Envelope) -> None:
@@ -2807,6 +3072,7 @@ class AppCore(QObject):
                 self.error.emit(f"could not retry file offer: {exc}")
 
     def _on_closed(self, fp: str, reason: str | None) -> None:
+        self.drop_call(fp)
         self._mirror_auth_peers.discard(fp)
         self._mirror_request_device_ids.pop(fp, None)
         self._mirror_request_device_public_keys.pop(fp, None)

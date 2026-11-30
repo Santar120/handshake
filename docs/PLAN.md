@@ -196,9 +196,18 @@ a local git stash, not in the history.)
       tests using a fake PortAudio. PyAudio is an optional extra
       (`pip install .[calls]`); without it the app degrades to "calls
       unavailable".
-- [ ] **Voice call lifecycle**: `media_offer` / `media_answer`
-      signaling, in-call UI (mute, hang up), connected/disconnected
-      states, and explicit microphone permission before capture starts.
+- [x] **Voice call signaling** (the non-UI half of the lifecycle):
+      `media_offer` / `media_answer` / `media_reject` / `hangup` / `data`
+      ride the encrypted channel; `AppCore` runs a 4-state call machine
+      (calling/offered/in_call/ended), routes media envelopes, and streams
+      20 ms Opus frames both ways. Verified headless: a 440 Hz tone round-
+      trips caller→callee→caller with 0.99 correlation (no WebRTC). The
+      `media_offer`/`answer` `sdp` field is replaced by an explicit
+      `action` + `profile` (the old pair were byte-identical and ambiguous).
+- [ ] **Voice call UI + lifecycle polish**: wire the in-call controls
+      (mute, answer, reject, hang up) into the call buttons, drive
+      connected/disconnected from `call_state_changed`, and add explicit
+      microphone permission before capture starts.
 - [ ] **Video after voice is stable**: camera permission, frame capture,
       an efficient codec carried the same way, and rendering. Screen
       share reuses the same media path (`screen_share_*` messages are
