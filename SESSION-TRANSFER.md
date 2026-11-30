@@ -1,13 +1,19 @@
 # Handshake — Session Transfer
 
 > Read this first if you're a fresh AI session picking up this project.
-> Last updated: 2026-11-30. Working tree clean, `main` pushed to origin
-> (local and GitHub in sync). **Phase 7 voice and video calls are both
+> Last updated: 2026-11-30 (tip `70875d6`, pushed; working tree clean,
+> local and GitHub in sync). **Phase 7 voice and video calls are both
 > complete through the UI** — voice (steps 1–4) and video (steps 5–8: VP8
 > codec + camera/display + multi-media negotiation with graceful
 > degradation + VP8 frame transport + in-call preview panes with a
 > self-view) are all committed and working over the same encrypted
-> channel. **The only remaining Phase 7 item is screen share (step 9).**
+> channel. **Screen share is in progress and PAUSED at its 2nd sub-step:**
+> sub-step 1 (the `mss`-based capture layer, `app/core/screen.py`) is
+> committed (`34e36af`); sub-steps 2–4 (signaling / frame transport / UI)
+> are on hold while the user-selectable media-quality design (1:1
+> "meet-in-the-middle" negotiation, group per-leg quality) is being
+> refined in `docs/PLAN.md` §Refinements — the quality design changes
+> what the signaling must negotiate, so it's being settled first.
 
 ## 1. What this project is
 
@@ -20,16 +26,19 @@ codebase. Full spec: `handshake-build-prompt.md` in the repo root.
   signed snapshots, revocation), conflict rules, direct file transfers
   (with resume), and per-chat Partitions (quota + retention).
 - **Phase 7 (voice/video calls) is IN PROGRESS — voice and video are both
-  complete; only screen share remains.** Media rides the existing
-  encrypted channel (Opus audio + VP8 video in `media` envelopes). **Voice
-  calls are fully working** — codec, mic/speaker, signaling, and the
-  in-call UI are all committed (steps 1–4). **Video calls are fully
-  working** (steps 5–8: VP8 codec + camera capture/display + multi-media
-  negotiation with graceful degradation + VP8 frame transport + in-call
-  preview panes with a local self-view, all headless-tested) — a call
-  carries voice, video, or both, and the UI shows both video feeds. **Only
-  screen share (step 9) remains** — see §6 and the Phase 7 section of
-  `docs/PLAN.md`.
+  complete; screen share is paused at sub-step 2.** Media rides the
+  existing encrypted channel (Opus audio + VP8 video in `media`
+  envelopes). **Voice calls are fully working** — codec, mic/speaker,
+  signaling, and the in-call UI are all committed (steps 1–4). **Video
+  calls are fully working** (steps 5–8: VP8 codec + camera capture/display
+  + multi-media negotiation with graceful degradation + VP8 frame
+  transport + in-call preview panes with a local self-view, all
+  headless-tested) — a call carries voice, video, or both, and the UI
+  shows both video feeds. **Screen share** (the last Phase 7 feature):
+  sub-step 1 (capture layer) is committed; sub-steps 2–4 (signaling /
+  frame transport / UI) are **on hold** while the user-selectable
+  media-quality design is being refined — see §6, `docs/PLAN.md`
+  §Refinements, and the commit list below.
 - The user is **NOT a crypto expert**. They want plain-language
   explanations, short answers, and **one item at a time**.
 - The user prefers small, incremental steps: "don't overthink it, break it
@@ -351,6 +360,11 @@ the card's address → `Peer.host`/`port`.
 ## 5. Git history (newest first — top ~16; full log in git)
 
 ```
+70875d6 Plan: record user-selectable media quality refinement (simple/advanced)
+34e36af Add the screen capture layer for screen sharing (Phase 7, screen step 1)
+3f1f0f0 Plan friend-group relays: shared presence + auto relay discovery
+83eaf7f Plan group calls (multi-party voice/video) on the back burner
+b158a64 Add the video call UI: preview panes, self-view, and Video button (Phase 7, step 8)
 2fac631 Add video call signaling: multi-media negotiation, degradation, frame transport (Phase 7, step 7)
 8c826de Add VP8 video codec + camera capture layer for video calls (Phase 7, steps 5-6)
 173b68f Wire the in-call UI and make call signaling thread-safe (Phase 7, step 4)
@@ -449,14 +463,37 @@ stale.
    red-frame render check of the pane pixmap (9 tests in
    `tests/test_chat_view.py`; suite at 243).
 
-   **Remaining:** (i) **screen share** over the same media path (the
-   `screen_share_*` messages are already scaffolded). See the Phase 7
-   section of `docs/PLAN.md`.
+   **Remaining (paused by user decision, 2026-11-30):** **screen share**
+   over the same media path. Sub-step 1 is **committed** (`34e36af`):
+   `app/core/screen.py` — an `mss`-based `ScreenCapture` thread (grab →
+   fit ≤1280×720 aspect-preserving via Pillow → RGB bytes to a callback,
+   probe grab at start, clean degrade via `on_error`), the new optional
+   `.[screen]` extra (`mss`, pure-Python, no C library), and 13 tests
+   (suite 32 files / 256 tests). Sub-steps 2–4 (signaling / frame
+   transport / UI) are **on hold**: the user wants to settle the
+   user-selectable media-quality design first — a simple Low/Medium/High
+   (High = HD default) view + an advanced view, and 1:1 calls/shares
+   negotiate a "meet-in-the-middle" quality (sender's willing quality ∩
+   receiver's capability ∩ both directions' bandwidth; the sender encodes
+   once at the agreed quality, no transcoding). In groups, each receiver
+   leg keeps its own negotiated quality (per-leg encode on the mesh —
+   don't penalise the whole group for one weak receiver). Full design in
+   `docs/PLAN.md` §"Refinements". **When resuming:** re-read that section;
+   the quality tiers must ride the offer/answer `profiles` (that's what
+   sub-step 2's signaling negotiates), and the scaffolded
+   `ScreenShareConfigDialog` should be reshaped into the simple/advanced
+   control.
 2. **Phase 5/6 leftovers** (small, recorded in PLAN.md): one-time
    handling/retention choices in Direct mode; in-eviction prompt options
    (raise cap / preserve files) for Partitions.
-3. **Back burner** (unscheduled): relay system, passive check/listen,
-   per-chat settings expansion, friend-of-friend forwarding.
+3. **Refinements** (unscheduled, in PLAN.md §Refinements): user-selectable
+   media quality (simple Low/Medium/High + advanced view; 1:1
+   meet-in-the-middle negotiation; group per-leg quality).
+4. **Back burner** (unscheduled): group calls (multi-party voice/video —
+   group keys over 1:1 channels, mesh voice / star mix-down video,
+   per-leg quality), relay system (+ friend-group relays refinement:
+   shared presence, auto relay discovery), passive check/listen, per-chat
+   settings expansion, friend-of-friend forwarding.
 
 ## 7. Gotchas (learned the hard way)
 

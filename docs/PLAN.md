@@ -305,14 +305,46 @@ reliability. Record from the user's design direction (2026-11-30):
 - **Advanced view (toggle)**: pick resolution and bitrate (and fps)
   independently, with a one-line hint that the two trade against each
   other (higher resolution at the same bitrate = softer picture).
-- Quality settings are **local** (they describe what *I* send; the peer
-  just decodes whatever arrives) — no negotiation message needed, unlike
-  the media-type offer/answer. Persist per user, applied from the next
-  call / share onward.
+- **1:1 negotiation ("meet in the middle")**: the user's choice is what I'm
+  willing to send / what I can comfortably receive (and I'm fine sending
+  more if the other side accepts). In a 1:1 call or share, the effective
+  quality is the overlap of both sides — sender's willing quality,
+  receiver's capability, and both directions' bandwidth. This generalises
+  the existing offer/answer: `profiles` already carries a per-type
+  profile, and a quality tier rides in the same fields. The sender encodes
+  once at the agreed quality — no transcoding anywhere. Example: sender
+  wants 1080p60, the receiver's connection caps at 480p → the share runs
+  at 480p; or the receiver wants HD but the sender's uplink is weak → it
+  runs at what the uplink can sustain. Settings persist per user.
 - The scaffolded `ScreenShareConfigDialog` already sketches frame-rate and
   bitrate-tier choices; this refinement reshapes it (or a shared
   settings section) into the simple/advanced two-view control above,
   shared by video calls and screen share.
+
+### Group media quality (per-leg — don't penalise the whole group)
+
+Question recorded from the user (2026-11-30): in a group, if everyone can
+take high quality *except one* receiver, the group should not be
+downgraded to the weakest member. Options considered:
+
+- **Sender-side per-leg encode (preferred, and the natural fit)**: our
+  media is a p2p mesh — a sender already sends each receiver its own
+  encrypted copy over a separate 1:1 channel (pairwise keys; there is no
+  group broadcast). So the sender simply encodes the same source at each
+  leg's negotiated quality: the weak receiver's leg runs low, everyone
+  else keeps HD. Cost: N encodes of one frame for N receivers — fine for
+  small groups and bounded by the planned group-size cap (back burner:
+  group calls).
+- **Receiver-side transcode (rejected as the primary path)**: send
+  high quality to everyone and let the weak receiver downscale locally.
+  The weak receiver is usually exactly the device lacking the CPU and
+  bandwidth to decode a heavy stream, and *everyone* pays full
+  bandwidth. Keep only as a fallback idea.
+- **Open question**: live mid-call quality switching (true multi-stream
+  from the sender, so a receiver can switch tiers without re-negotiating)
+  vs. re-negotiating when settings change. Out of scope for the initial
+  group-calls entry; per-leg negotiated quality is enough for small
+  groups.
 
 ## Back burner (recorded, not scheduled)
 
@@ -399,6 +431,13 @@ of **friend-group discovery**:
     receives every stream, renders the video grid itself, and re-encodes a
     single VP8 feed per other member (audio can be mixed to a single Opus
     stream the same way — PyAudio/PyAV can sum PCM).
+  - **Per-leg quality (no group penalty).** Because every receiver leg is
+    its own 1:1 encrypted channel, each sender encodes the same source at
+    the quality that *leg* negotiated — the one weak receiver gets a low
+    leg while everyone else keeps HD, so the group is never downgraded to
+    its weakest member. (See "Group media quality" under Refinements; the
+    star/mix-down above is a host re-encoding per leg, which is the same
+    idea at the host.)
 - Signaling would move from per-peer offer/answer to a small group-session
   protocol (create / join / leave / key-rotate messages, still riding the
   existing encrypted channels for the control plane).
